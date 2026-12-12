@@ -25,8 +25,19 @@ def test_default_decisions_equal_rules_and_validate_on_scored_cases(db):
         ev = gather_candidates(cid, db)
         dec = default_decisions(ev)
         assert validate_decisions(ev, dec) == [], cid
+        if any(ld.all_or_nothing for ld in dec.limits):
+            continue  # indivisible bookings: a default rule the bare engine does not apply
         rules = compute_plan(ev).model_dump(exclude={"decisions"})
         assert compute_plan(ev, dec).model_dump(exclude={"decisions"}) == rules, cid
+
+
+def test_indivisible_booking_is_all_or_nothing_by_default(db):
+    ev = gather_candidates("case_586", db)
+    dec = default_decisions(ev)
+    assert [ld.limit_id for ld in dec.limits if ld.all_or_nothing] == ["ad-limit_728", "ad-limit_730"]
+    plan = compute_plan(ev, dec)
+    # $139 signed block for ad_75 cannot be booked partially with the $82 left
+    assert [(a.ad_id, a.allocation_usd) for a in plan.allocations] == [("ad_76", 73)]
 
 
 def test_ambiguities_only_use_visible_records(db):

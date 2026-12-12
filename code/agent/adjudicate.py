@@ -23,6 +23,7 @@ import os
 from pydantic import BaseModel, Field
 
 from .adjudicator import (
+    enforce_indivisible,
     Ambiguity, Decisions, LimitDecision, QuestionParams, Quoted, RecordDecision,
     default_decisions, is_pending, quote_found, validate_decisions,
 )
@@ -142,8 +143,10 @@ def build_prompt(ev: CaseEvidence, ambiguities: list[Ambiguity]) -> str:
         payload["creative_check"] = (
             "If a limit note sets a creative requirement (what the artwork must or must not "
             "show, body-copy language, CTA), check each ad against it using its copy, cta and "
-            "media_description. Block only the ads that fail it; an ad that meets it stays "
-            "bookable under that limit.")
+            "media_description. Block only the ads that clearly fail it; an ad that meets it "
+            "stays bookable under that limit. If the requirement is about what the artwork or "
+            "footage shows and the ad has no media_description, you cannot verify it: do not "
+            "block on that basis (keep the default).")
     return "<case_data>\n" + json.dumps(payload, ensure_ascii=False, indent=1) + "\n</case_data>"
 
 
@@ -170,7 +173,7 @@ def adjudicate(ev: CaseEvidence, ambiguities: list[Ambiguity], client: LLMClient
     except LLMError as exc:
         base.flags.append(f"fallback: model call failed: {str(exc)[:200]}")
         return base
-    merged = merge(ev, ambiguities, base, res.value, min_conf)
+    merged = enforce_indivisible(ev, merge(ev, ambiguities, base, res.value, min_conf))
     errors = validate_decisions(ev, merged)
     if errors:
         base.flags.append("fallback: invalid decisions: " + "; ".join(errors[:5]))

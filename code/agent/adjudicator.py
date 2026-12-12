@@ -273,12 +273,32 @@ def default_decisions(ev: CaseEvidence) -> Decisions:
             reason="latest limit reported and in effect by as_of" if lim
             else "no limit reported and in effect by as_of"))
 
+    enforce_indivisible(ev, dec)
     if case.outcome_value_usd is not None:
         dec.params.outcome_value_usd = Quoted(value=case.outcome_value_usd,
                                               quote="request column outcome_value_usd")
     if case.incentive_cost_usd is not None:
         dec.params.incentive_cost_usd = Quoted(value=case.incentive_cost_usd,
                                                quote="request column incentive_cost_usd")
+    return dec
+
+
+INDIVISIBLE = re.compile(r"no partial placement|indivisible booking", re.I)
+
+
+def enforce_indivisible(ev: CaseEvidence, dec: Decisions) -> Decisions:
+    """A limit row whose note says the booking is indivisible is all-or-nothing, always.
+
+    This is not a judgment call, so code applies it to default and adjudicated decisions alike.
+    """
+    notes = {lim.limit_id: lim.reason or "" for lim in ev.ad_limits}
+    for ld in dec.limits:
+        if ld.limit_id and INDIVISIBLE.search(notes.get(ld.limit_id, "")) \
+                and not ld.all_or_nothing:
+            ld.all_or_nothing = True
+            if dec.source == "adjudicator":
+                dec.flags.append(f"note: {ld.limit_id} is an indivisible booking; "
+                                 f"all_or_nothing set by code")
     return dec
 
 
