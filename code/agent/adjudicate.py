@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from .adjudicator import (
     Ambiguity, Decisions, LimitDecision, QuestionParams, Quoted, RecordDecision,
-    default_decisions, quote_found, validate_decisions,
+    default_decisions, is_pending, quote_found, validate_decisions,
 )
 from .config import REPO_ROOT, load_settings
 from .engine import CaseEvidence
@@ -175,6 +175,9 @@ def merge(ev: CaseEvidence, ambiguities: list[Ambiguity], base: Decisions,
             dec.flags.append(f"dropped: {r.record_id} was not an ambiguous record")
         elif r.confidence < min_conf:
             dec.flags.append(f"dropped: {r.record_id} {r.action} at confidence {r.confidence}")
+        elif r.action == "exclude" and is_pending(ev, r.record_type, r.record_id):
+            dec.flags.append(f"dropped: {r.record_id} is pending (settles after as_of); "
+                             "it stays pending")
         else:
             dec.records = [x for x in dec.records
                            if (x.record_type, x.record_id) != (r.record_type, r.record_id)]

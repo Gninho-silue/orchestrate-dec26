@@ -252,7 +252,7 @@ def default_decisions(ev: CaseEvidence) -> Decisions:
         if amb.kind == "revised_outcome":
             chosen = select_outcome_report(case, ev.delivery(amb.delivery_id))
             for rid in amb.record_ids:
-                if rid != chosen.report_id:
+                if rid != chosen.report_id and not is_pending(ev, "outcome_report", rid):
                     dec.records.append(RecordDecision(
                         record_type="outcome_report", record_id=rid, action="exclude",
                         reason=f"superseded by later visible report {chosen.report_id}"))
@@ -285,6 +285,19 @@ def default_decisions(ev: CaseEvidence) -> Decisions:
 # --------------------------------------------------------------------------- guardrail
 
 
+def is_pending(ev: CaseEvidence, record_type: str, record_id: str) -> bool:
+    """A visible report with no value yet that settles after as_of: it must stay pending."""
+    for d in ev.deliveries:
+        rows = (d.outcome_reports if record_type == "outcome_report"
+                else d.secondary_reports if record_type == "secondary_report" else [])
+        for r in rows:
+            if r.report_id == record_id:
+                value = r.count if record_type == "outcome_report" else r.numerator
+                return (r.visible and value is None and r.settles_on is not None
+                        and r.settles_on > ev.case.as_of)
+    return False
+
+
 def validate_decisions(ev: CaseEvidence, dec: Decisions) -> list[str]:
     """Errors that make a decision set unusable. Empty list = safe to apply."""
     from .engine import case_scope_ids
@@ -305,6 +318,8 @@ def validate_decisions(ev: CaseEvidence, dec: Decisions) -> list[str]:
             errors.append(f"{r.record_id} is reported after as_of and cannot be used")
         elif r.record_type == "delivery" and not rec.in_window:
             errors.append(f"{r.record_id} was delivered after as_of")
+        elif r.action == "exclude" and is_pending(ev, r.record_type, r.record_id):
+            errors.append(f"{r.record_id} is pending (settles after as_of) and cannot be excluded")
     for lim in dec.limits:
         if lim.scope_id not in scopes:
             errors.append(f"limit decision for {lim.scope_id}, which is not a case scope")
