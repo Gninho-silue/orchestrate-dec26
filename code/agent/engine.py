@@ -619,5 +619,14 @@ def check_proposed_test(case: Case, unallocated: float, dec: Decisions | None
     )
 
 
+def delivery_metric(ev: CaseEvidence, delivery_id: str, dec: Decisions | None = None
+                    ) -> PairMetric | None:
+    """Metrics for one delivery on its own (e.g. one A/B arm); None if it was not gathered."""
+    d = next((x for x in ev.deliveries if x.delivery_id == delivery_id), None)
+    if d is None:
+        return None
+    return _pair_metric(ev, ev.scope(d.scope_id), d.ad_id, [d], dec)
+
+
 def case_scope_ids(ev: CaseEvidence) -> set[str]:
     return {s.scope_id for s in ev.scopes if s.case_id == ev.case.case_id}
