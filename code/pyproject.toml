@@ -1,0 +1,28 @@
+[project]
+name = "orchestrate-agent"
+version = "0.1.0"
+description = "Single-agent pipeline starter: LLM wrapper, tools, retrieval, guardrails, eval harness."
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=1.40"]          # OpenAI, Ollama, Groq, any OpenAI-compatible endpoint
+anthropic = ["anthropic>=0.40"]
+server = ["fastapi>=0.110", "uvicorn>=0.29"]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["agent", "eval"]
