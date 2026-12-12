@@ -16,6 +16,7 @@ guardrail any model answer must pass before the engine uses it.
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from datetime import date
 from typing import TYPE_CHECKING, Literal
@@ -32,6 +33,7 @@ AmbiguityKind = Literal[
     "ad_limit_choice",            # several limit rows, a future-effective row, or a capacity count
     "pooled_deliveries",          # several in-window deliveries for one (scope, ad) pair
     "missing_unit_value",         # net_value request without outcome_value_usd
+    "test_terms",                 # question asks for a test and prices/dates appear in the text
 ]
 RecordType = Literal["outcome_report", "secondary_report", "delivery"]
 OverrideStatus = Literal["partial_window", "projected", "pending", "unavailable"]
@@ -64,14 +66,18 @@ class LimitDecision(BaseModel):
     ad_id: str
     limit_id: str | None = Field(description="The ad_limits row that applies; None means no ad cap")
     blocked: bool = Field(False, description="True if the pair cannot be booked at all")
+    all_or_nothing: bool = Field(
+        False, description="True for an indivisible booking: fund the full limit amount or nothing")
     reason: str
     confidence: float = Field(1.0, ge=0, le=1)
 
 
 class Quoted(BaseModel):
-    """A value read from the question, with the words it came from."""
+    """A value read from the question or an ad-limit note, with the exact words it came from."""
     value: float
-    quote: str
+    quote: str = Field(description="Verbatim span from the question or the note, copied exactly")
+    source_id: str | None = Field(
+        None, description="ad-limit id when the quote comes from a note; null for the question")
 
 
 class QuestionParams(BaseModel):
@@ -82,10 +88,14 @@ class QuestionParams(BaseModel):
     test_price_per_arm_usd: Quoted | None = None
     test_arms: int = 2
     test_fees_usd: Quoted | None = None
+    test_min_sample_per_arm: Quoted | None = None
+    test_available_sample_per_arm: Quoted | None = None
     test_start_on: date | None = None
     test_delivery_days: int | None = None
     test_reporting_days: int | None = None
     result_needed_by: date | None = None
+    test_terms_quote: str | None = Field(
+        None, description="Verbatim span stating the test dates or durations, if any")
 
 
 class Decisions(BaseModel):
@@ -94,6 +104,7 @@ class Decisions(BaseModel):
     records: list[RecordDecision] = Field(default_factory=list)
     limits: list[LimitDecision] = Field(default_factory=list)
     params: QuestionParams = Field(default_factory=QuestionParams)
+    flags: list[str] = Field(default_factory=list, description="Fallbacks and dropped decisions")
 
     def record(self, record_type: RecordType, record_id: str) -> RecordDecision | None:
         return next((r for r in self.records
@@ -173,11 +184,38 @@ def find_ambiguities(ev: CaseEvidence) -> list[Ambiguity]:
                 default="latest row reported and in effect by as_of; "
                         "its max_spend_usd caps the pair"))
 
+    notes = test_notes(ev)
+    if TEST_WORDS.search(case.question) and (MONEY.search(case.question) or notes):
+        out.append(Ambiguity(
+            ambiguity_id="test_terms", kind="test_terms", record_ids=[n.limit_id for n in notes],
+            labels=[f"{n.limit_id}: {n.reason}" for n in notes],
+            default="no test price, fee, sample or timing fields"))
+
     if case.objective == "net_value" and case.outcome_value_usd is None:
         out.append(Ambiguity(
             ambiguity_id="missing_unit_value", kind="missing_unit_value", record_ids=[],
             labels=[case.question],
             default="net value unavailable; no pair is fundable"))
+    return out
+
+
+TEST_WORDS = re.compile(r"\b(test|a/b|experiment|arm)s?\b", re.IGNORECASE)
+MONEY = re.compile(r"\$\s?\d")
+_TEST_NOTE = re.compile(r"per[- ]arm|each arm|\barms?\b|setup|fee|readout|experiment|\btest\b|"
+                        r"days? after|allow .* days|start ", re.IGNORECASE)
+
+
+def test_notes(ev: CaseEvidence):
+    """Visible ad-limit notes in case scopes that state test prices, fees, samples or dates."""
+    from .engine import case_scope_ids
+
+    scopes = case_scope_ids(ev)
+    seen, out = set(), []
+    for lim in ev.ad_limits:
+        if (lim.visible and lim.scope_id in scopes and _TEST_NOTE.search(lim.reason)
+                and lim.reason not in seen):
+            seen.add(lim.reason)
+            out.append(lim)
     return out
 
 
@@ -271,4 +309,28 @@ def validate_decisions(ev: CaseEvidence, dec: Decisions) -> list[str]:
             errors.append(f"unit value given for unknown ad {ad_id}")
     if p.test_arms < 2:
         errors.append("a test needs at least two arms")
+    sources = _quote_sources(ev)
+    quoted = [(n, getattr(p, n)) for n in ("outcome_value_usd", "incentive_cost_usd",
+                                           "test_price_per_arm_usd", "test_fees_usd",
+                                           "test_min_sample_per_arm",
+                                           "test_available_sample_per_arm")]
+    quoted += [(f"unit_value_by_ad[{a}]", q) for a, q in p.unit_value_by_ad.items()]
+    for name, q in quoted:
+        if q is None or q.quote.startswith("request column"):
+            continue
+        if not any(_norm(q.quote) in src for src in sources):
+            errors.append(f"{name} quote {q.quote!r} is not in the question or a visible note")
+    if p.test_terms_quote and not any(_norm(p.test_terms_quote) in src for src in sources):
+        errors.append(f"test_terms_quote {p.test_terms_quote!r} is not in the source text")
     return errors
+
+
+def _norm(text: str) -> str:
+    text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"')
+    text = text.replace("\u201d", '"').replace("\u2013", "-").replace("\u2014", "-")
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _quote_sources(ev: CaseEvidence) -> list[str]:
+    """Texts a quote may come from: the question and every visible ad-limit note."""
+    return [_norm(ev.case.question)] + [_norm(lim.reason) for lim in ev.ad_limits if lim.visible]

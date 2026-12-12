@@ -576,6 +576,13 @@ def compute_plan(ev: CaseEvidence, decisions: Decisions | None = None) -> Plan:
             caps["ad_limit"] = ad_cap
         binding = min(caps, key=caps.get)
         amount = max(0.0, caps[binding])
+        ld = dec.limit_for(m.scope_id, m.ad_id) if dec else None
+        if ld is not None and ld.all_or_nothing and ad_cap and amount < ad_cap - 1e-9:
+            steps.append(PlanStep(
+                ad_id=m.ad_id, scope_id=m.scope_id, action="skipped",
+                reason=f"indivisible {money_str(ad_cap)} booking does not fit the "
+                       f"{money_str(amount)} available"))
+            continue
         if amount <= 0:
             why = {"ad_limit": "pair blocked by decision" if blocked
                    else f"ad limit {lim.limit_id if lim else ''} is $0",
@@ -626,6 +633,10 @@ def delivery_metric(ev: CaseEvidence, delivery_id: str, dec: Decisions | None = 
     if d is None:
         return None
     return _pair_metric(ev, ev.scope(d.scope_id), d.ad_id, [d], dec)
+
+
+def money_str(x: float) -> str:
+    return f"${int(x)}" if float(x).is_integer() else f"${x:.2f}"
 
 
 def case_scope_ids(ev: CaseEvidence) -> set[str]:

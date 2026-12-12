@@ -1,0 +1,75 @@
+"""LLM adjudicator wiring, offline: a fake responder stands in for the provider."""
+import pytest
+
+from agent.adjudicate import TOOL_NAME, adjudicate, build_prompt
+from agent.adjudicator import find_ambiguities
+from agent.config import Settings
+from agent.engine import compute_plan, gather_candidates, get_db
+from agent.llm import ChatResponse, LLMClient, ToolCall
+from agent.run_log import NullLog
+
+
+@pytest.fixture(scope="module")
+def db():
+    return get_db()
+
+
+def _client(args=None, fail=False):
+    def responder(system, messages, tools, force_tool):
+        if fail:
+            raise ValueError("provider down")
+        return ChatResponse("", [ToolCall("c1", TOOL_NAME, args)], 100, 20)
+    return LLMClient(Settings(max_retries=0), NullLog(), responder=responder)
+
+
+def test_prompt_holds_only_ambiguous_records(db):
+    ev = gather_candidates("case_01", db)
+    amb = find_ambiguities(ev)
+    prompt = build_prompt(ev, amb)
+    assert "ad-limit_01" in prompt and "delivery_01" not in prompt
+    assert "secondary-report_05" not in prompt  # reported after as_of
+
+
+def test_valid_limit_decision_is_applied(db):
+    ev = gather_candidates("case_01", db)
+    args = {"limits": [{"scope_id": "scope_110", "ad_id": "ad_12", "limit_id": "ad-limit_01",
+                        "blocked": True, "reason": "test", "confidence": 0.9}]}
+    dec = adjudicate(ev, find_ambiguities(ev), _client(args))
+    assert dec.source == "adjudicator" and dec.limit_for("scope_110", "ad_12").blocked
+    assert compute_plan(ev, dec).unallocated_budget_usd == 70
+
+
+def test_out_of_scope_and_low_confidence_decisions_are_dropped(db):
+    ev = gather_candidates("case_01", db)
+    args = {"records": [{"record_type": "outcome_report", "record_id": "outcome-report_02",
+                         "action": "exclude", "reason": "not ambiguous"}],
+            "limits": [{"scope_id": "scope_110", "ad_id": "ad_12", "limit_id": None,
+                        "reason": "unsure", "confidence": 0.2}]}
+    dec = adjudicate(ev, find_ambiguities(ev), _client(args))
+    assert not dec.records and dec.limit_for("scope_110", "ad_12").limit_id == "ad-limit_01"
+    assert any("not an ambiguous record" in f for f in dec.flags)
+    assert any("confidence 0.2" in f for f in dec.flags)
+
+
+def test_unquoted_param_falls_back_to_defaults(db):
+    ev = gather_candidates("case_636", db)
+    args = {"params": {"test_price_per_arm_usd": {"value": 30, "quote": "thirty dollars an arm"}}}
+    dec = adjudicate(ev, find_ambiguities(ev), _client(args))
+    assert dec.source == "default_rules"
+    assert any(f.startswith("fallback: invalid decisions") for f in dec.flags)
+
+
+def test_quoted_param_from_question_is_kept(db):
+    ev = gather_candidates("case_636", db)
+    args = {"params": {"test_price_per_arm_usd": {"value": 25,
+                                                  "quote": "$25 of media for each arm"}}}
+    dec = adjudicate(ev, find_ambiguities(ev), _client(args))
+    assert dec.params.test_price_per_arm_usd.value == 25
+    assert compute_plan(ev, dec).test.fits_budget is True
+
+
+def test_provider_failure_falls_back(db):
+    ev = gather_candidates("case_01", db)
+    dec = adjudicate(ev, find_ambiguities(ev), _client(fail=True))
+    assert dec.source == "default_rules"
+    assert any(f.startswith("fallback: model call failed") for f in dec.flags)
