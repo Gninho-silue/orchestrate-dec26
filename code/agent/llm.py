@@ -18,6 +18,7 @@ import hashlib
 import inspect
 import json
 import random
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -28,6 +29,7 @@ from pydantic import BaseModel, ValidationError
 
 from .config import Settings
 from .run_log import RunLog
+from .usage import UsageLedger
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -221,10 +223,33 @@ class _AnthropicAdapter:
 
 
 # ---------------------------------------------------------------- client
+class RateLimiter:
+    """At most `rpm` calls per rolling minute, spaced evenly (60/rpm seconds apart)."""
+
+    def __init__(self, rpm: float | None):
+        self.interval = 60.0 / rpm if rpm else 0.0
+        self._next = 0.0
+        self._lock = threading.Lock()
+
+    def wait(self) -> float:
+        if not self.interval:
+            return 0.0
+        with self._lock:
+            now = time.monotonic()
+            delay = max(0.0, self._next - now)
+            self._next = max(now, self._next) + self.interval
+        if delay:
+            time.sleep(delay)
+        return delay
+
+
 class LLMClient:
-    def __init__(self, settings: Settings, log: RunLog, responder: Responder | None = None):
+    def __init__(self, settings: Settings, log: RunLog, responder: Responder | None = None,
+                 usage: UsageLedger | None = None):
         self.s = settings
         self.log = log
+        self.usage = usage
+        self.limiter = RateLimiter(settings.rpm)
         if responder is not None:
             self._call = responder
         elif settings.provider == "openai":
@@ -265,29 +290,40 @@ class LLMClient:
         hit = self._cache_get(key)
         if hit:
             self.log.event("llm_call", tag=tag, cached=True)
+            self._record(tag, cached=True, replayed_input_tokens=hit.input_tokens,
+                         replayed_output_tokens=hit.output_tokens)
             return hit, True
-        delay = 1.0
+        delay = max(1.0, self.limiter.interval)  # a 429 under a rate cap needs a full slot
         for attempt in range(1, self.s.max_retries + 2):
+            waited = self.limiter.wait()
             t0 = time.perf_counter()
             try:
                 r = self._call(system, messages, tools, force_tool)
             except Exception as exc:  # provider SDK errors vary; classify them
+                self._record(tag, attempt=attempt, error=type(exc).__name__,
+                             ms=round((time.perf_counter() - t0) * 1000))
                 if attempt > self.s.max_retries or not _is_transient(exc):
                     self.log.event("llm_error", tag=tag, error=repr(exc)[:500])
                     raise LLMError(f"{type(exc).__name__}: {exc}") from exc
-                sleep = min(delay, 20) * (0.5 + random.random())
+                sleep = min(delay, 60) * (0.5 + random.random())
                 self.log.event("llm_retry", tag=tag, attempt=attempt, wait_s=round(sleep, 1),
                                error=type(exc).__name__)
                 time.sleep(sleep)
                 delay *= 2
                 continue
-            self.log.event("llm_call", tag=tag, cached=False, attempt=attempt,
-                           ms=round((time.perf_counter() - t0) * 1000),
+            ms = round((time.perf_counter() - t0) * 1000)
+            self.log.event("llm_call", tag=tag, cached=False, attempt=attempt, ms=ms,
                            in_tok=r.input_tokens, out_tok=r.output_tokens,
                            tool_calls=[c.name for c in r.tool_calls])
+            self._record(tag, cached=False, attempt=attempt, ms=ms, waited_s=round(waited, 1),
+                         input_tokens=r.input_tokens, output_tokens=r.output_tokens)
             self._cache_put(key, r)
             return r, False
         raise LLMError("unreachable")
+
+    def _record(self, tag: str, **fields: Any) -> None:
+        if self.usage is not None:
+            self.usage.record(provider=self.s.provider, model=self.s.model, tag=tag, **fields)
 
     def structured(self, system: str, user: str | list[dict], model: type[T],
                    name: str = "submit", description: str = "Submit the final answer.",

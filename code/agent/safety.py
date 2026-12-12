@@ -10,6 +10,7 @@ import re
 _SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"csk-[A-Za-z0-9_\-]{16,}"),            # Cerebras
     re.compile(r"\b(?:\d[ -]?){13,19}\b"),            # card-like numbers
     re.compile(r"(?i)(api[_-]?key|token|password)\s*[:=]\s*\S+"),
 ]

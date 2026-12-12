@@ -5,10 +5,15 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
-def load_dotenv(path: str | Path = ".env") -> None:
-    """Minimal .env loader. Real environment variables always win."""
-    p = Path(path)
+
+def load_dotenv(path: str | Path | None = None) -> None:
+    """Minimal .env loader. Real environment variables always win.
+
+    Without a path: ./.env if present, else the repository-root .env.
+    """
+    p = Path(path) if path else (Path(".env") if Path(".env").exists() else REPO_ROOT / ".env")
     if not p.exists():
         return
     for line in p.read_text(encoding="utf-8").splitlines():
@@ -31,6 +36,7 @@ class Settings:
     cache_dir: Path | None = None
     workers: int = 4
     min_confidence: float = 0.55
+    rpm: float | None = None  # client-side request cap (requests per minute); None = no cap
 
 
 def load_settings(dry_run: bool = False) -> Settings:
@@ -41,6 +47,9 @@ def load_settings(dry_run: bool = False) -> Settings:
     if provider != "fake" and not model:
         raise SystemExit("LLM_MODEL is empty. Set it in .env, or use --dry-run.")
     cache = env("LLM_CACHE_DIR", ".cache/llm").strip()
+    if cache and not Path(cache).is_absolute():
+        cache = str(REPO_ROOT / cache)  # same cache whatever the working directory
+    rpm = env("LLM_RPM", "5").strip()
     return Settings(
         provider=provider,
         model=model,
@@ -52,4 +61,5 @@ def load_settings(dry_run: bool = False) -> Settings:
         cache_dir=Path(cache) if cache and provider != "fake" else None,
         workers=int(env("WORKERS", "4")),
         min_confidence=float(env("MIN_CONFIDENCE", "0.55")),
+        rpm=float(rpm) if rpm and provider != "fake" else None,
     )
