@@ -77,7 +77,7 @@ switched off, so the rule is a guess.
 - **`measurement_definition`:** 522 rows, 8 of them in sample scopes. Labels such as "Dashboard placeholder. The signed qualifying outcome report controls the decision." or "Session denominator … final day is incomplete" suggest that some rows must be excluded or marked `partial_window`.
 - **Secondary metric name mismatch:** 30 scored secondary rows use a `metric` other than the request's `secondary_metric` (case_189, 209, 349, 358, 380, 382). Match on the metric name, and leave a mismatched row out rather than treating it as the limit metric.
 - **`incentive_cost_usd`:** 10 scored net_value requests have it set and `outcome_value_usd` blank, and ask for "signed contribution terms" (case_59, 145, 245, 282). The formula and the source of the per-order value are unverified.
-- **Pooling:** 10 scored (scope, ad) pairs have more than one delivery by `as_of`. Pooling spend and outcomes across them is not shown in any sample.
+- **Pooling:** 10 scored (scope, ad) pairs have more than one delivery by `as_of`. Pooling spend and outcomes across them is not shown in any sample. The engine pools by default: it sums spend, outcomes and the secondary numerator and denominator, and any pending delivery makes the pair pending.
 
 ## Numbers I could not reproduce
 
