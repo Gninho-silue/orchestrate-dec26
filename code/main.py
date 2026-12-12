@@ -32,6 +32,8 @@ from agent.adjudicator import default_decisions, find_ambiguities  # noqa: E402
 from agent.baseline import OUTPUT_COLUMNS, build_row  # noqa: E402
 from agent.engine import Case, gather_candidates, get_db  # noqa: E402
 from agent.usage import render_markdown  # noqa: E402
+from agent.vision import load_descriptions  # noqa: E402
+from agent.writer import write_fields  # noqa: E402
 
 # Cerebras list price for gpt-oss-120b, USD per 1M tokens (input, output); confirm on billing.
 DEFAULT_PRICES = ["cerebras/gpt-oss-120b=0.35,0.75"]
@@ -58,6 +60,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=REPO_ROOT / "output.csv")
     ap.add_argument("--limit", type=int, default=None, help="only the first N requests")
     ap.add_argument("--no-llm", action="store_true", help="default decisions only, no model calls")
+    ap.add_argument("--no-writer", action="store_true",
+                    help="adjudicate with the model but keep the template text")
     ap.add_argument("--price", action="append", default=None,
                     help="provider/model=IN,OUT in USD per 1M tokens (repeatable); "
                          f"default {DEFAULT_PRICES[0]}")
@@ -80,8 +84,9 @@ def main(argv: list[str] | None = None) -> int:
         run_dir = REPO_ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S-nollm")
         run_dir.mkdir(parents=True, exist_ok=True)
 
+    media_notes = load_descriptions()  # cache only; agent.vision --yes fills it
     t0 = time.time()
-    rows, fallbacks, adjudicated = [], 0, 0
+    rows, fallbacks, adjudicated, written = [], 0, 0, 0
     with open(run_dir / "decisions.jsonl", "w", encoding="utf-8", newline="\n") as trace:
         for i, req in enumerate(requests, 1):
             ev = gather_candidates(Case.from_row(req), db)
@@ -93,10 +98,15 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 dec = default_decisions(ev)
             row, plan = build_row(ev, dec)
+            writer_flags: list[str] = []
+            if client is not None and not args.no_writer:
+                fields, writer_flags = write_fields(ev, plan, dec, client, row, media_notes)
+                row.update(fields)
+                written += bool(fields)
             rows.append(row)
             trace.write(json.dumps({
                 "case_id": ev.case.case_id, "ambiguities": sorted({a.kind for a in amb}),
-                "source": dec.source, "flags": dec.flags,
+                "source": dec.source, "flags": dec.flags, "writer_flags": writer_flags,
                 "changes": diff_from_defaults(ev, dec) if dec.source == "adjudicator" else [],
                 "allocations": row["allocations_json"],
                 "unallocated_budget_usd": row["unallocated_budget_usd"],
@@ -111,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         w.writeheader()
         w.writerows(rows)
     print(f"wrote {len(rows)} rows to {args.out} in {time.time() - t0:.1f}s "
-          f"({adjudicated} adjudicated, {fallbacks} fallbacks)")
+          f"({adjudicated} adjudicated, {fallbacks} fallbacks, {written} written by the model)")
 
     if usage is not None:
         md = render_markdown(usage.records, len(requests),
