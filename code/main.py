@@ -3,6 +3,7 @@
     python code/main.py                       # 500 scored requests -> <repo>/output.csv
     python code/main.py --requests dataset/sample_marketing_requests.csv --out runs/sample.csv
     python code/main.py --no-llm              # deterministic baseline, no model calls
+    python code/main.py --no-vision           # skip describing uncached images
 
 Per case: gather evidence; if find_ambiguities() is non-empty, the LLM adjudicator decides
 the ambiguous records (validated, with fallback to defaults); otherwise default decisions.
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -33,7 +35,7 @@ from agent.adjudicator import default_decisions, find_ambiguities  # noqa: E402
 from agent.baseline import OUTPUT_COLUMNS, build_row  # noqa: E402
 from agent.engine import Case, gather_candidates, get_db  # noqa: E402
 from agent.usage import render_markdown  # noqa: E402
-from agent.vision import load_descriptions  # noqa: E402
+from agent.vision import VisionClient, cached, image_paths, load_descriptions  # noqa: E402
 from agent.writer import write_fields  # noqa: E402
 
 # Cerebras prices, USD per 1M tokens (input, output), as given by the user.
@@ -54,6 +56,23 @@ def parse_prices(values: list[str]) -> dict[str, tuple[float, float]]:
     return prices
 
 
+def describe_missing_images(usage) -> None:
+    """Describe images not yet in .cache/vision (one call each, then cached for good)."""
+    todo = [p for p in image_paths() if not cached(p)]
+    if not todo:
+        return
+    if not os.environ.get("VISION_MODEL"):
+        print(f"vision: {len(todo)} images undescribed and VISION_MODEL unset; skipping")
+        return
+    vc = VisionClient(usage=usage)
+    print(f"vision: describing {len(todo)} images with {vc.model}", flush=True)
+    for p in todo:
+        try:
+            vc.describe(p)
+        except Exception as exc:  # a missing description only weakens the creative checks
+            print(f"  vision: {p}: {type(exc).__name__}: {str(exc)[:120]}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--requests", type=Path,
@@ -63,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-llm", action="store_true", help="default decisions only, no model calls")
     ap.add_argument("--no-writer", action="store_true",
                     help="adjudicate with the model but keep the template text")
+    ap.add_argument("--no-vision", action="store_true",
+                    help="do not describe uncached images (use the cache as it is)")
     ap.add_argument("--price", action="append", default=None,
                     help="provider/model=IN,OUT in USD per 1M tokens (repeatable); "
                          f"default {DEFAULT_PRICES[0]}")
@@ -86,7 +107,9 @@ def main(argv: list[str] | None = None) -> int:
         run_dir = REPO_ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S-nollm")
         run_dir.mkdir(parents=True, exist_ok=True)
 
-    media_notes = load_descriptions()  # cache only; agent.vision --yes fills it
+    if client is not None and not args.no_vision:
+        describe_missing_images(usage)
+    media_notes = load_descriptions()  # cached image descriptions
     use_writer = client is not None and not args.no_writer
 
     def process(ev, amb) -> dict:
