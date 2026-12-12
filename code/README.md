@@ -41,7 +41,7 @@ Other commands:
 
 ```bash
 python code/main.py --no-llm          # deterministic baseline: default rules, template text, no calls
-python -m agent.validate_output ../output.csv --requests ../dataset/marketing_requests.csv   # from code/
+cd code; python -m agent.validate_output ..\output.csv     # validator (defaults to the 500 scored requests)
 python code/evaluation/main.py        # writes code/evaluation/evaluation.md
 python -m pytest code                 # 49 offline tests, no model calls
 ```
@@ -125,7 +125,7 @@ The 46 decisions that first differed from the defaults were reviewed by hand. Th
 
 ## Cost and reproducibility
 
-- **Cost.** The full run costs **$1.31 from an empty cache**: about 2.86M tokens, mostly gpt-oss-120b, plus about $0.05 for the one-time image descriptions. That assumes gpt-oss-120b at $0.35/$0.75 and inkling-2-small at $0.19/$1.50 per 1M tokens (input/output). A rerun with a warm cache makes no paid calls. Details are in `evaluation/usage_report.md`.
+- **Cost.** A full run from an empty cache costs about **$1.31**: $1.26 for gpt-oss-120b (about 2.80M tokens over 799 calls) plus $0.05 for the one-time image descriptions with inkling-2-small. Prices are $0.35/$0.75 and $0.19/$1.50 per 1M input/output tokens. The figure is measured from the original calls behind run `20261212-215751-e941f9`, which produced the submitted CSV from a warm cache and made 0 paid calls. Details are in `evaluation/usage_report.md`.
 - **Wall-clock time.** About 1 minute at WORKERS=6 and LLM_RPM=200.
 - **Nondeterminism.** Calls use temperature 0, and every response is cached on disk by request hash in `.cache/llm/`, so a warm rerun reproduces `output.csv` exactly. The provider does not guarantee identical completions, so a cold rerun can word the text fields differently.
   - Allocations and metrics are computed by the engine. They change only if the adjudicator decides an ambiguous record differently, which affects at most the 253 adjudicated cases.

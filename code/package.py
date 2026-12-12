@@ -9,7 +9,7 @@ Builds <repo>/submission-stage/ from scratch, then a fresh <repo>/code.zip from 
   - traces/<run>/: decisions.jsonl, events.jsonl, usage.jsonl, usage_report.md of the scored
     run (default: the newest run with one trace line per scored request), and
     traces/vision/<run>/usage.jsonl for the image-description runs.
-Every staged text file is scanned for key-shaped strings (sk-, sk-ant-, csk-, gsk_, a long
+Every staged text file is scanned for key-shaped strings (sk-, sk-ant-, Cerebras c-s-k-, gsk_, a long
 value assigned to an *_API_KEY/TOKEN/PASSWORD name) and for the literal secret values of the
 repo-root .env (compared, never printed); any hit stops packaging.
 The dataset, output.csv, log.txt, .cache/ and the virtual environment are never staged.
@@ -31,7 +31,7 @@ sys.path.insert(0, str(CODE_DIR))
 import re  # noqa: E402
 
 KEY_SHAPES = [
-    re.compile(r"\b(?:sk-ant-|sk-|csk-|gsk_)[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\b(?:sk-ant-|sk-|c[s]k-|gsk_)[A-Za-z0-9_\-]{16,}"),
     re.compile(r"(?i)\b\w*(?:api_?key|token|password|secret)\w*\s*[:=]\s*['\"]?"
                r"[A-Za-z0-9_\-]{20,}"),
 ]
