@@ -30,7 +30,8 @@ def check_case(db, req, decisions=None) -> dict:
     rem = plan.unallocated_budget_usd
     alloc_ok = got == exp and abs(rem - float(so["unallocated_budget_usd"])) < 0.01
 
-    dm = {(m["ad_variant_id"], m["scope"]["scope_id"]): m for m in json.loads(so["decision_metrics_json"])}
+    dm = {(m["ad_variant_id"], m["scope"]["scope_id"]): m
+          for m in json.loads(so["decision_metrics_json"])}
     ours = {(m["ad_variant_id"], m["scope"]["scope_id"]): m for m in plan.decision_metrics_json()}
     diffs = []
     for key, m in dm.items():

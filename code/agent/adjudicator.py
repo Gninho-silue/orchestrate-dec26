@@ -1,0 +1,274 @@
+"""Adjudicator contract: the decisions a model may make about a case, and nothing else.
+
+The engine computes every number. The adjudicator only answers the questions the
+rules cannot settle from structure alone:
+
+  * per ambiguous record: keep or exclude it, and why (e.g. a "Dashboard placeholder"
+    outcome row, a revised count, a secondary report under another metric name)
+  * per (scope, ad) pair with competing limits: which ad_limits row applies, or none,
+    and whether the pair is blocked (e.g. "indivisible booking", zero capacity)
+  * parameters parsed from the question text: unit values, test prices, fees, dates
+
+No LLM is called here yet. default_decisions() writes the current rules
+(DATA_NOTES.md) as an explicit Decisions object, so compute_plan(ev, default_decisions(ev))
+gives exactly the same plan as compute_plan(ev). validate_decisions() is the
+guardrail any model answer must pass before the engine uses it.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from .engine import CaseEvidence
+
+AmbiguityKind = Literal[
+    "outcome_label",              # outcome row carries a measurement_definition label
+    "revised_outcome",            # several visible outcome rows for one delivery and event
+    "secondary_metric_mismatch",  # secondary row under a metric name other than the request's
+    "ad_limit_choice",            # several limit rows, a future-effective row, or a capacity count
+    "pooled_deliveries",          # several in-window deliveries for one (scope, ad) pair
+    "missing_unit_value",         # net_value request without outcome_value_usd
+]
+RecordType = Literal["outcome_report", "secondary_report", "delivery"]
+OverrideStatus = Literal["partial_window", "projected", "pending", "unavailable"]
+
+
+class Ambiguity(BaseModel):
+    """One question for the adjudicator, with what the default rules would do."""
+    ambiguity_id: str
+    kind: AmbiguityKind
+    record_ids: list[str]
+    scope_id: str | None = None
+    ad_id: str | None = None
+    delivery_id: str | None = None
+    labels: list[str] = Field(default_factory=list, description="Free text the decision hinges on")
+    default: str = Field(description="What the deterministic rules do without a decision")
+
+
+class RecordDecision(BaseModel):
+    record_type: RecordType
+    record_id: str
+    action: Literal["keep", "exclude"]
+    status_override: OverrideStatus | None = Field(
+        None, description="Status to report when the kept record does not settle the metric")
+    reason: str
+    confidence: float = Field(1.0, ge=0, le=1)
+
+
+class LimitDecision(BaseModel):
+    scope_id: str
+    ad_id: str
+    limit_id: str | None = Field(description="The ad_limits row that applies; None means no ad cap")
+    blocked: bool = Field(False, description="True if the pair cannot be booked at all")
+    reason: str
+    confidence: float = Field(1.0, ge=0, le=1)
+
+
+class Quoted(BaseModel):
+    """A value read from the question, with the words it came from."""
+    value: float
+    quote: str
+
+
+class QuestionParams(BaseModel):
+    outcome_value_usd: Quoted | None = None
+    incentive_cost_usd: Quoted | None = None
+    unit_value_by_ad: dict[str, Quoted] = Field(
+        default_factory=dict, description="Per-ad signed contribution, when the question gives one")
+    test_price_per_arm_usd: Quoted | None = None
+    test_arms: int = 2
+    test_fees_usd: Quoted | None = None
+    test_start_on: date | None = None
+    test_delivery_days: int | None = None
+    test_reporting_days: int | None = None
+    result_needed_by: date | None = None
+
+
+class Decisions(BaseModel):
+    case_id: str
+    source: Literal["default_rules", "adjudicator"] = "default_rules"
+    records: list[RecordDecision] = Field(default_factory=list)
+    limits: list[LimitDecision] = Field(default_factory=list)
+    params: QuestionParams = Field(default_factory=QuestionParams)
+
+    def record(self, record_type: RecordType, record_id: str) -> RecordDecision | None:
+        return next((r for r in self.records
+                     if r.record_type == record_type and r.record_id == record_id), None)
+
+    def excluded(self, record_type: RecordType, record_id: str) -> bool:
+        r = self.record(record_type, record_id)
+        return r is not None and r.action == "exclude"
+
+    def kept(self, record_type: RecordType, record_id: str) -> bool:
+        r = self.record(record_type, record_id)
+        return r is not None and r.action == "keep"
+
+    def limit_for(self, scope_id: str, ad_id: str) -> LimitDecision | None:
+        return next((lim for lim in self.limits
+                     if lim.scope_id == scope_id and lim.ad_id == ad_id), None)
+
+
+# --------------------------------------------------------------------------- questions
+
+
+def find_ambiguities(ev: CaseEvidence) -> list[Ambiguity]:
+    """Records the rules cannot settle by structure. Uses only what is visible at as_of."""
+    from .engine import case_scope_ids
+
+    case = ev.case
+    scopes = case_scope_ids(ev)
+    out: list[Ambiguity] = []
+    pairs: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+    for d in ev.deliveries:
+        if d.scope_id not in scopes or not d.in_window or d.ad_source != "campaign":
+            continue
+        pairs[(d.scope_id, d.ad_id)].append(d.delivery_id)
+        outs = [o for o in d.outcome_reports
+                if o.visible and o.stage == "outcome" and o.event == case.success_event]
+        for o in outs:
+            if o.measurement_definition:
+                out.append(Ambiguity(
+                    ambiguity_id=f"outcome_label:{o.report_id}", kind="outcome_label",
+                    record_ids=[o.report_id], scope_id=d.scope_id, ad_id=d.ad_id,
+                    delivery_id=d.delivery_id, labels=[o.measurement_definition],
+                    default="keep; the latest visible outcome row is used"))
+        if len(outs) > 1:
+            out.append(Ambiguity(
+                ambiguity_id=f"revised_outcome:{d.delivery_id}", kind="revised_outcome",
+                record_ids=[o.report_id for o in outs], scope_id=d.scope_id, ad_id=d.ad_id,
+                delivery_id=d.delivery_id,
+                labels=[f"{o.report_id} {o.reported_on} count={o.count} settles_on={o.settles_on}: "
+                        f"{o.measurement_definition or ''}".strip() for o in outs],
+                default="use the latest, "
+                        f"{max(outs, key=lambda o: (o.reported_on, o.report_id)).report_id}"))
+        for s in d.secondary_reports:
+            if s.visible and s.metric != case.secondary_metric:
+                out.append(Ambiguity(
+                    ambiguity_id=f"secondary_metric_mismatch:{s.report_id}",
+                    kind="secondary_metric_mismatch", record_ids=[s.report_id],
+                    scope_id=d.scope_id, ad_id=d.ad_id, delivery_id=d.delivery_id,
+                    labels=[f"report metric {s.metric!r} vs request {case.secondary_metric!r}"],
+                    default="exclude; the secondary is unavailable without a same-name report"))
+
+    for (scope_id, ad_id), dids in pairs.items():
+        if len(dids) > 1:
+            out.append(Ambiguity(
+                ambiguity_id=f"pooled_deliveries:{scope_id}:{ad_id}", kind="pooled_deliveries",
+                record_ids=dids, scope_id=scope_id, ad_id=ad_id,
+                default="pool spend, outcomes and secondary counts across all of them"))
+        limits = [lim for lim in ev.limits_for(scope_id, ad_id) if lim.visible]
+        if len(limits) > 1 or any(not lim.effective or lim.remaining_capacity is not None
+                                  for lim in limits):
+            out.append(Ambiguity(
+                ambiguity_id=f"ad_limit_choice:{scope_id}:{ad_id}", kind="ad_limit_choice",
+                record_ids=[lim.limit_id for lim in limits], scope_id=scope_id, ad_id=ad_id,
+                labels=[f"{lim.limit_id} ${lim.max_spend_usd} capacity={lim.remaining_capacity} "
+                        f"effective {lim.effective_on} reported {lim.reported_on}: {lim.reason}"
+                        for lim in limits],
+                default="latest row reported and in effect by as_of; "
+                        "its max_spend_usd caps the pair"))
+
+    if case.objective == "net_value" and case.outcome_value_usd is None:
+        out.append(Ambiguity(
+            ambiguity_id="missing_unit_value", kind="missing_unit_value", record_ids=[],
+            labels=[case.question],
+            default="net value unavailable; no pair is fundable"))
+    return out
+
+
+# --------------------------------------------------------------------------- defaults
+
+
+def default_decisions(ev: CaseEvidence) -> Decisions:
+    """The current rules written out as explicit decisions."""
+    from .engine import case_scope_ids, select_ad_limit, select_outcome_report
+
+    case = ev.case
+    dec = Decisions(case_id=case.case_id)
+    scopes = case_scope_ids(ev)
+
+    for amb in find_ambiguities(ev):
+        if amb.kind == "revised_outcome":
+            chosen = select_outcome_report(case, ev.delivery(amb.delivery_id))
+            for rid in amb.record_ids:
+                if rid != chosen.report_id:
+                    dec.records.append(RecordDecision(
+                        record_type="outcome_report", record_id=rid, action="exclude",
+                        reason=f"superseded by later visible report {chosen.report_id}"))
+        elif amb.kind == "secondary_metric_mismatch":
+            dec.records.append(RecordDecision(
+                record_type="secondary_report", record_id=amb.record_ids[0], action="exclude",
+                reason=amb.labels[0]))
+
+    seen: set[tuple[str, str]] = set()
+    for d in ev.deliveries:
+        key = (d.scope_id, d.ad_id)
+        if d.scope_id not in scopes or key in seen or not ev.limits_for(*key):
+            continue
+        seen.add(key)
+        lim = select_ad_limit(ev, *key)
+        dec.limits.append(LimitDecision(
+            scope_id=d.scope_id, ad_id=d.ad_id, limit_id=lim.limit_id if lim else None,
+            reason="latest limit reported and in effect by as_of" if lim
+            else "no limit reported and in effect by as_of"))
+
+    if case.outcome_value_usd is not None:
+        dec.params.outcome_value_usd = Quoted(value=case.outcome_value_usd,
+                                              quote="request column outcome_value_usd")
+    if case.incentive_cost_usd is not None:
+        dec.params.incentive_cost_usd = Quoted(value=case.incentive_cost_usd,
+                                               quote="request column incentive_cost_usd")
+    return dec
+
+
+# --------------------------------------------------------------------------- guardrail
+
+
+def validate_decisions(ev: CaseEvidence, dec: Decisions) -> list[str]:
+    """Errors that make a decision set unusable. Empty list = safe to apply."""
+    from .engine import case_scope_ids
+
+    errors: list[str] = []
+    if dec.case_id != ev.case.case_id:
+        errors.append(f"case_id {dec.case_id} does not match {ev.case.case_id}")
+    scopes = case_scope_ids(ev)
+    outs = {o.report_id: o for d in ev.deliveries for o in d.outcome_reports}
+    secs = {s.report_id: s for d in ev.deliveries for s in d.secondary_reports}
+    dels = {d.delivery_id: d for d in ev.deliveries}
+    for r in dec.records:
+        table = {"outcome_report": outs, "secondary_report": secs, "delivery": dels}[r.record_type]
+        rec = table.get(r.record_id)
+        if rec is None:
+            errors.append(f"{r.record_type} {r.record_id} is not in this case's evidence")
+        elif r.record_type != "delivery" and not rec.visible:
+            errors.append(f"{r.record_id} is reported after as_of and cannot be used")
+        elif r.record_type == "delivery" and not rec.in_window:
+            errors.append(f"{r.record_id} was delivered after as_of")
+    for lim in dec.limits:
+        if lim.scope_id not in scopes:
+            errors.append(f"limit decision for {lim.scope_id}, which is not a case scope")
+        if lim.limit_id is None:
+            continue
+        row = next((x for x in ev.limits_for(lim.scope_id, lim.ad_id)
+                    if x.limit_id == lim.limit_id), None)
+        if row is None:
+            errors.append(f"{lim.limit_id} does not belong to {lim.scope_id}/{lim.ad_id}")
+        elif not row.visible:
+            errors.append(f"{lim.limit_id} is reported after as_of and cannot be used")
+    p = dec.params
+    for name in ("outcome_value_usd", "incentive_cost_usd", "test_price_per_arm_usd",
+                 "test_fees_usd"):
+        q = getattr(p, name)
+        if q is not None and q.value < 0:
+            errors.append(f"{name} is negative")
+    for ad_id in p.unit_value_by_ad:
+        if ad_id not in ev.ads:
+            errors.append(f"unit value given for unknown ad {ad_id}")
+    if p.test_arms < 2:
+        errors.append("a test needs at least two arms")
+    return errors

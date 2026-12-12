@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .adjudicator import Decisions
 from .data import brief_index, load_db
 
 Objective = Literal["cost_per_outcome", "net_value", "max_confirmed_outcomes"]
@@ -241,7 +243,8 @@ def gather_candidates(case: Case | str, db: sqlite3.Connection | None = None) ->
         ).fetchall()
     for d in delivery_rows:
         if d["ad_id"] not in ad_rows:
-            ad_rows[d["ad_id"]] = db.execute("select * from ads where ad_id=?", (d["ad_id"],)).fetchone()
+            ad_rows[d["ad_id"]] = db.execute(
+                "select * from ads where ad_id=?", (d["ad_id"],)).fetchone()
     ads = {a: Ad(**{k: r[k] for k in r.keys()}) for a, r in ad_rows.items()}
 
     peer_scope_ids = sorted({d["scope_id"] for d in delivery_rows} - set(case_scope_ids))
@@ -257,7 +260,8 @@ def gather_candidates(case: Case | str, db: sqlite3.Connection | None = None) ->
                                                   r["delivery_id"])):
         did = d["delivery_id"]
         outs = [OutcomeReport(**dict(r), visible=r["reported_on"] <= asof) for r in db.execute(
-            "select * from outcome_reports where delivery_id=? order by reported_on, report_id", (did,))]
+            "select * from outcome_reports where delivery_id=? order by reported_on, report_id",
+            (did,))]
         secs = [SecondaryReport(**dict(r), visible=r["reported_on"] <= asof) for r in db.execute(
             "select * from secondary_reports where delivery_id=? order by reported_on, report_id",
             (did,))]
@@ -281,7 +285,8 @@ def gather_candidates(case: Case | str, db: sqlite3.Connection | None = None) ->
     if delivery_ids:
         qd = ",".join("?" * len(delivery_ids))
         comp_ids = [r[0] for r in db.execute(
-            f"select distinct comparison_id from ab_tests where delivery_id in ({qd})", delivery_ids)]
+            f"select distinct comparison_id from ab_tests where delivery_id in ({qd})",
+            delivery_ids)]
         if comp_ids:
             qc = ",".join("?" * len(comp_ids))
             arms = [ABArm(**dict(r), visible=r["reported_on"] <= asof) for r in db.execute(
@@ -300,16 +305,26 @@ def gather_candidates(case: Case | str, db: sqlite3.Connection | None = None) ->
 # --------------------------------------------------------------------------- default rules
 
 
-def select_outcome_report(case: Case, d: Delivery) -> OutcomeReport | None:
-    """Latest visible outcome-stage report for the request's success_event."""
+def select_outcome_report(case: Case, d: Delivery, dec: Decisions | None = None
+                          ) -> OutcomeReport | None:
+    """Latest visible outcome-stage report for the request's success_event, minus exclusions."""
     rows = [r for r in d.outcome_reports
-            if r.visible and r.stage == "outcome" and r.event == case.success_event]
+            if r.visible and r.stage == "outcome" and r.event == case.success_event
+            and not (dec and dec.excluded("outcome_report", r.report_id))]
     return max(rows, key=lambda r: (r.reported_on, r.report_id), default=None)
 
 
-def select_secondary_report(case: Case, d: Delivery) -> SecondaryReport | None:
-    """Latest visible report for the request's secondary_metric (matched by name)."""
-    rows = [r for r in d.secondary_reports if r.visible and r.metric == case.secondary_metric]
+def select_secondary_report(case: Case, d: Delivery, dec: Decisions | None = None
+                            ) -> SecondaryReport | None:
+    """Latest visible report for the request's secondary_metric (matched by name).
+
+    A report under another metric name counts only if a decision keeps it explicitly.
+    """
+    rows = [r for r in d.secondary_reports
+            if r.visible
+            and (r.metric == case.secondary_metric
+                 or (dec and dec.kept("secondary_report", r.report_id)))
+            and not (dec and dec.excluded("secondary_report", r.report_id))]
     return max(rows, key=lambda r: (r.reported_on, r.report_id), default=None)
 
 
@@ -317,6 +332,16 @@ def select_ad_limit(ev: CaseEvidence, scope_id: str, ad_id: str) -> AdLimit | No
     """Latest limit that is both reported and in effect by the cutoff."""
     rows = [lim for lim in ev.limits_for(scope_id, ad_id) if lim.visible and lim.effective]
     return max(rows, key=lambda r: (r.effective_on, r.reported_on, r.limit_id), default=None)
+
+
+def resolve_ad_limit(ev: CaseEvidence, scope_id: str, ad_id: str, dec: Decisions | None
+                     ) -> tuple[AdLimit | None, bool]:
+    """(limit row that applies, pair blocked?). A decision overrides the default rule."""
+    ld = dec.limit_for(scope_id, ad_id) if dec else None
+    if ld is None:
+        return select_ad_limit(ev, scope_id, ad_id), False
+    row = next((x for x in ev.limits_for(scope_id, ad_id) if x.limit_id == ld.limit_id), None)
+    return row, ld.blocked
 
 
 # --------------------------------------------------------------------------- plan
@@ -371,6 +396,16 @@ class PlanStep(BaseModel):
     reason: str
 
 
+class ProposedTestCheck(BaseModel):
+    estimated_cost_usd: float
+    available_for_test_usd: float
+    fits_budget: bool
+    shortfall_usd: float
+    result_ready_on: date | None = None
+    result_needed_by: date | None = None
+    fits_deadline: bool | None = None
+
+
 class Plan(BaseModel):
     case_id: str
     objective: Objective
@@ -379,6 +414,8 @@ class Plan(BaseModel):
     allocations: list[Allocation]
     unallocated_budget_usd: float
     steps: list[PlanStep]
+    test: ProposedTestCheck | None = None
+    decisions: Decisions
 
     def allocations_json(self) -> list[dict]:
         return [{"ad_variant_id": a.ad_id, "scope": {"scope_id": a.scope_id},
@@ -405,11 +442,27 @@ def _clean(x: float | None):
     return int(x) if float(x).is_integer() else round(x, 2)
 
 
-def _pair_metric(ev: CaseEvidence, scope: Scope, ad_id: str, ds: list[Delivery]) -> PairMetric:
+def _unit_value(case: Case, ad_id: str, dec: Decisions | None) -> float | None:
+    """Net value per outcome: per-ad value, else the request's value, minus any incentive."""
+    p = dec.params if dec else None
+    value = case.outcome_value_usd
+    incentive = case.incentive_cost_usd or 0
+    if p is not None:
+        if ad_id in p.unit_value_by_ad:
+            value = p.unit_value_by_ad[ad_id].value
+        elif p.outcome_value_usd is not None:
+            value = p.outcome_value_usd.value
+        if p.incentive_cost_usd is not None:
+            incentive = p.incentive_cost_usd.value
+    return None if value is None else value - incentive
+
+
+def _pair_metric(ev: CaseEvidence, scope: Scope, ad_id: str, ds: list[Delivery],
+                 dec: Decisions | None) -> PairMetric:
     case = ev.case
     spend = sum(d.spend_usd for d in ds)
 
-    outs = [select_outcome_report(case, d) for d in ds]
+    outs = [select_outcome_report(case, d, dec) for d in ds]
     if any(o is None for o in outs):
         outcomes, p_status = None, "unavailable"
     elif any(o.count is None for o in outs):
@@ -422,15 +475,19 @@ def _pair_metric(ev: CaseEvidence, scope: Scope, ad_id: str, ds: list[Delivery])
         if case.objective == "cost_per_outcome":
             value = round(spend / outcomes, 2) if outcomes else None
         elif case.objective == "net_value":
-            if case.outcome_value_usd is not None:
-                unit_value = case.outcome_value_usd - (case.incentive_cost_usd or 0)
+            unit_value = _unit_value(case, ad_id, dec)
+            if unit_value is not None:
                 value = round(outcomes * unit_value - spend, 2)
         else:
             value = float(outcomes)
         if value is None:
             p_status = "unavailable"
+    overrides = [r.status_override for o in outs if o and dec
+                 for r in [dec.record("outcome_report", o.report_id)] if r and r.status_override]
+    if overrides and p_status == "confirmed":
+        p_status = overrides[0]
 
-    secs = [select_secondary_report(case, d) for d in ds]
+    secs = [select_secondary_report(case, d, dec) for d in ds]
     num = den = None
     if any(s is None for s in secs):
         s_value, s_status = None, "unavailable"
@@ -440,7 +497,10 @@ def _pair_metric(ev: CaseEvidence, scope: Scope, ad_id: str, ds: list[Delivery])
         s_status = "pending" if all(s.settles_on for s in unsettled) else "unavailable"
     else:
         num, den = sum(s.numerator for s in secs), sum(s.denominator for s in secs)
-        s_value, s_status = (round(100 * num / den, 2), "confirmed") if den else (None, "unavailable")
+        if den:
+            s_value, s_status = round(100 * num / den, 2), "confirmed"
+        else:
+            s_value, s_status = None, "unavailable"
     lim, op = case.secondary_limit_pct, case.secondary_operator
     meets = None if s_value is None else (s_value <= lim if op == "<=" else s_value >= lim)
 
@@ -478,14 +538,22 @@ def _rank_value(objective: str, m: PairMetric) -> float:
     return m.primary.value
 
 
-def compute_plan(ev: CaseEvidence) -> Plan:
-    """Metrics for every case-scope (ad, scope) pair, then a greedy capped allocation."""
+def compute_plan(ev: CaseEvidence, decisions: Decisions | None = None) -> Plan:
+    """Metrics for every case-scope (ad, scope) pair, then a greedy capped allocation.
+
+    decisions=None applies the default rules; a Decisions object overrides record choices,
+    limit choices and question parameters. Only a confirmed primary counts as fundable, so a
+    status_override such as partial_window keeps a pair out of the allocation.
+    """
     case = ev.case
+    dec = decisions
+    scopes = case_scope_ids(ev)
     groups: dict[tuple[str, str], list[Delivery]] = defaultdict(list)
     for d in ev.deliveries:
-        if d.in_window and d.ad_source == "campaign" and d.scope_id in _case_scope_ids(ev):
+        if (d.in_window and d.ad_source == "campaign" and d.scope_id in scopes
+                and not (dec and dec.excluded("delivery", d.delivery_id))):
             groups[(d.scope_id, d.ad_id)].append(d)
-    metrics = [_pair_metric(ev, ev.scope(s), a, ds) for (s, a), ds in groups.items()]
+    metrics = [_pair_metric(ev, ev.scope(s), a, ds, dec) for (s, a), ds in groups.items()]
 
     steps = [PlanStep(ad_id=m.ad_id, scope_id=m.scope_id, action="skipped", reason=m.blocked_reason)
              for m in metrics if not m.fundable]
@@ -499,15 +567,18 @@ def compute_plan(ev: CaseEvidence) -> Plan:
         sc = ev.scope(m.scope_id)
         room = scope_left.setdefault(m.scope_id, sc.max_spend_usd
                                      if sc.max_spend_usd is not None else float("inf"))
-        lim = select_ad_limit(ev, m.scope_id, m.ad_id)
+        lim, blocked = resolve_ad_limit(ev, m.scope_id, m.ad_id, dec)
         ad_cap = lim.max_spend_usd if lim is not None and lim.max_spend_usd is not None else None
+        if blocked:
+            ad_cap = 0.0
         caps = {"scope_cap": room, "budget": budget_left}
         if ad_cap is not None:
             caps["ad_limit"] = ad_cap
         binding = min(caps, key=caps.get)
         amount = max(0.0, caps[binding])
         if amount <= 0:
-            why = {"ad_limit": f"ad limit {lim.limit_id if lim else ''} is $0",
+            why = {"ad_limit": "pair blocked by decision" if blocked
+                   else f"ad limit {lim.limit_id if lim else ''} is $0",
                    "scope_cap": "scope cap already used", "budget": "budget used up"}[binding]
             steps.append(PlanStep(ad_id=m.ad_id, scope_id=m.scope_id, action="skipped", reason=why))
             continue
@@ -517,14 +588,36 @@ def compute_plan(ev: CaseEvidence) -> Plan:
             binding=binding,
         ))
         steps.append(PlanStep(ad_id=m.ad_id, scope_id=m.scope_id, action="funded",
-                              amount_usd=amount, reason=f"rank {len(allocations)}, bound by {binding}"))
+                              amount_usd=amount,
+                              reason=f"rank {len(allocations)}, bound by {binding}"))
         budget_left -= amount
         scope_left[m.scope_id] -= amount
 
     return Plan(case_id=case.case_id, objective=case.objective, budget_usd=case.budget_usd,
                 metrics=metrics, allocations=allocations, unallocated_budget_usd=budget_left,
-                steps=steps)
+                steps=steps, test=check_proposed_test(case, budget_left, dec),
+                decisions=dec or Decisions(case_id=case.case_id))
 
 
-def _case_scope_ids(ev: CaseEvidence) -> set[str]:
+def check_proposed_test(case: Case, unallocated: float, dec: Decisions | None
+                        ) -> ProposedTestCheck | None:
+    """Cost of every arm plus fees against the budget left after rollout; timing if dated."""
+    p = dec.params if dec else None
+    if p is None or p.test_price_per_arm_usd is None:
+        return None
+    fees = p.test_fees_usd.value if p.test_fees_usd else 0
+    cost = p.test_arms * p.test_price_per_arm_usd.value + fees
+    ready = None
+    if p.test_delivery_days is not None and p.test_reporting_days is not None:
+        start = p.test_start_on or date.fromisoformat(case.as_of)
+        ready = start + timedelta(days=p.test_delivery_days + p.test_reporting_days)
+    return ProposedTestCheck(
+        estimated_cost_usd=cost, available_for_test_usd=unallocated,
+        fits_budget=cost <= unallocated + 1e-9, shortfall_usd=max(0.0, cost - unallocated),
+        result_ready_on=ready, result_needed_by=p.result_needed_by,
+        fits_deadline=(ready <= p.result_needed_by) if ready and p.result_needed_by else None,
+    )
+
+
+def case_scope_ids(ev: CaseEvidence) -> set[str]:
     return {s.scope_id for s in ev.scopes if s.case_id == ev.case.case_id}

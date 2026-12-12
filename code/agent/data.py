@@ -28,7 +28,8 @@ def load_db(dataset_dir: Path = DATASET_DIR) -> sqlite3.Connection:
             db.execute(ddl)
             rows = src.execute(f'select * from "{name}"').fetchall()
             if rows:
-                db.executemany(f'insert into "{name}" values ({",".join("?" * len(rows[0]))})', rows)
+                marks = ",".join("?" * len(rows[0]))
+                db.executemany(f'insert into "{name}" values ({marks})', rows)
         src.close()
     for name, fname in CSV_TABLES.items():
         with open(Path(dataset_dir) / fname, encoding="utf-8", newline="") as fh:
