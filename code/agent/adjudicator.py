@@ -21,7 +21,7 @@ from collections import defaultdict
 from datetime import date
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 if TYPE_CHECKING:
     from .engine import CaseEvidence
@@ -79,6 +79,19 @@ class Quoted(BaseModel):
     source_id: str | None = Field(
         None, description="ad-limit id when the quote comes from a note; null for the question")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _lenient(cls, data):
+        """Accept a bare quote string, and read `value` from the quote when it has one number."""
+        if isinstance(data, str):
+            data = {"quote": data}
+        if (isinstance(data, dict) and data.get("value") is None
+                and isinstance(data.get("quote"), str)):
+            nums = re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?", data["quote"])
+            if len(nums) == 1:
+                data = {**data, "value": float(nums[0].replace(",", ""))}
+        return data
+
 
 class QuestionParams(BaseModel):
     outcome_value_usd: Quoted | None = None
@@ -96,6 +109,11 @@ class QuestionParams(BaseModel):
     result_needed_by: date | None = None
     test_terms_quote: str | None = Field(
         None, description="Verbatim span stating the test dates or durations, if any")
+
+    @field_validator("test_terms_quote", mode="before")
+    @classmethod
+    def _quote_text(cls, v):
+        return v.get("quote") if isinstance(v, dict) else v
 
 
 class Decisions(BaseModel):
@@ -323,6 +341,12 @@ def validate_decisions(ev: CaseEvidence, dec: Decisions) -> list[str]:
     if p.test_terms_quote and not any(_norm(p.test_terms_quote) in src for src in sources):
         errors.append(f"test_terms_quote {p.test_terms_quote!r} is not in the source text")
     return errors
+
+
+def quote_found(ev: CaseEvidence, quote: str) -> bool:
+    """True if the quote appears verbatim (modulo spacing, quotes, dashes, case) in a source."""
+    q = _norm(quote)
+    return bool(q) and any(q in src for src in _quote_sources(ev))
 
 
 def _norm(text: str) -> str:

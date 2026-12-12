@@ -51,12 +51,29 @@ def test_out_of_scope_and_low_confidence_decisions_are_dropped(db):
     assert any("confidence 0.2" in f for f in dec.flags)
 
 
-def test_unquoted_param_falls_back_to_defaults(db):
+def test_unquoted_param_is_dropped_alone(db):
     ev = gather_candidates("case_636", db)
     args = {"params": {"test_price_per_arm_usd": {"value": 30, "quote": "thirty dollars an arm"}}}
     dec = adjudicate(ev, find_ambiguities(ev), _client(args))
+    assert dec.source == "adjudicator" and dec.params.test_price_per_arm_usd is None
+    assert any("not found verbatim" in f for f in dec.flags)
+
+
+def test_foreign_limit_row_falls_back_to_defaults(db):
+    ev = gather_candidates("case_01", db)
+    args = {"limits": [{"scope_id": "scope_110", "ad_id": "ad_12", "limit_id": "ad-limit_15",
+                        "reason": "wrong pair", "confidence": 0.9}]}
+    dec = adjudicate(ev, find_ambiguities(ev), _client(args))
     assert dec.source == "default_rules"
     assert any(f.startswith("fallback: invalid decisions") for f in dec.flags)
+
+
+def test_value_is_read_from_quote_when_missing(db):
+    ev = gather_candidates("case_637", db)
+    args = {"params": {"test_price_per_arm_usd": {"quote": "$25-per-arm minimum"}}}
+    dec = adjudicate(ev, find_ambiguities(ev), _client(args))
+    t = compute_plan(ev, dec).test
+    assert (t.estimated_cost_usd, t.fits_budget, t.shortfall_usd) == (50, False, 20)
 
 
 def test_quoted_param_from_question_is_kept(db):
