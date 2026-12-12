@@ -83,3 +83,20 @@ def test_unsupported_sentences_are_dropped():
 def test_citation_markers_are_stripped():
     from agent.writer import strip_citations
     assert strip_citations({"a": ["Cost held 【outcome-report_760】."]}) == {"a": ["Cost held."]}
+
+
+def test_new_creative_gets_null_id_but_fake_edit_ids_are_dropped(case01):
+    ev, plan, dec, row, facts = case01
+    out = WriterOutput(creative_recommendations=[
+        CreativeRec(action="make", ad_variant_id="new_ad_01", element="image",
+                    proposed_change="A new photo creative with the app on a phone.",
+                    reason="The question asks for a new creative."),
+        CreativeRec(action="edit", ad_variant_id="ad_58_variant_A", element="headline",
+                    proposed_change="Shorter headline.", reason="Fake base id.")],
+        rationale="Fund Boston text at $55. Fund Seattle video at $110.")
+    fields, flags = assemble(ev, plan, facts, out, row)
+    creative = json.loads(fields["creative_recommendations_json"])
+    assert [(c["ad_variant_id"], c["element"]) for c in creative] == [(None, "image")]
+    assert "action" not in creative[0]
+    assert any("replaced by null" in f for f in flags)
+    assert any("edit creative for unknown ad ad_58_variant_A dropped" in f for f in flags)

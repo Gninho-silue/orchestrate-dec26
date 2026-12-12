@@ -129,6 +129,21 @@ def build_prompt(ev: CaseEvidence, ambiguities: list[Ambiguity]) -> str:
             for a in ev.ads.values() if a.ad_id in ad_ids
         ],
     }
+    if any(a.kind == "ad_limit_choice" for a in ambiguities):
+        # Limit notes can set creative requirements (artwork content, copy language, CTA).
+        # Give the model what each image shows (cached vision descriptions, no API call).
+        from .vision import load_descriptions
+
+        notes = load_descriptions()
+        for entry in payload["ads"]:
+            desc = notes.get(ev.ads[entry["ad_id"]].media_path)
+            if desc:
+                entry["media_description"] = desc
+        payload["creative_check"] = (
+            "If a limit note sets a creative requirement (what the artwork must or must not "
+            "show, body-copy language, CTA), check each ad against it using its copy, cta and "
+            "media_description. Block only the ads that fail it; an ad that meets it stays "
+            "bookable under that limit.")
     return "<case_data>\n" + json.dumps(payload, ensure_ascii=False, indent=1) + "\n</case_data>"
 
 

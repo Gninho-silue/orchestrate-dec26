@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import re
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from .adjudicator import TEST_WORDS, Decisions
@@ -55,7 +57,9 @@ change the decision):
   and the secondary metric that would make the client switch, after both arms settle.
 - Cost and timing are attached by code from the facts; you may mention them in the rule.
 
-creative_recommendations (0 to 3): what to keep, edit or make. element = the part (e.g. "video
+creative_recommendations (0 to 3): what to keep, edit or make. action = "keep" or "edit" for an
+existing ad (ad_variant_id must be one of the facts' ads), or "make" for a new creative with no
+base variant (ad_variant_id null; never invent an id). element = the part (e.g. "video
 opening", "headline", "CTA", "image"). Put a timestamp window, image detail or exact line of
 copy in `reference` when it matters, and the record that shows it in `source_id`. For a new
 creative asked for by the question, describe the scene, the copy and the CTA. Use segment
@@ -70,6 +74,7 @@ Answer with the {TOOL_NAME} tool.
 
 
 class CreativeRec(BaseModel):
+    action: Literal["keep", "edit", "make"] = "edit"
     ad_variant_id: str | None
     element: str
     proposed_change: str
@@ -355,8 +360,13 @@ def assemble(ev: CaseEvidence, plan: Plan, facts: dict, out: WriterOutput, base_
     creative = []
     for r in out.creative_recommendations:
         if r.ad_variant_id is not None and r.ad_variant_id not in ev.ads:
-            flags.append(f"writer: creative for unknown ad {r.ad_variant_id} dropped")
-            continue
+            if r.action != "make":  # keep/edit must name a real ad of this case
+                flags.append(f"writer: {r.action} creative for unknown ad {r.ad_variant_id} "
+                             f"dropped")
+                continue
+            # a new creative has no base variant: the contract's shape is a null ad id
+            flags.append(f"writer: new creative id {r.ad_variant_id} replaced by null")
+            r = r.model_copy(update={"ad_variant_id": None})
         if r.source_id and r.source_id not in ids:
             flags.append(f"writer: creative cites unknown {r.source_id}; dropped")
             continue
@@ -371,7 +381,7 @@ def assemble(ev: CaseEvidence, plan: Plan, facts: dict, out: WriterOutput, base_
             continue
         if not numbers_ok(f"creative {r.element}", r.proposed_change, r.reason):
             continue
-        creative.append(r.model_dump())
+        creative.append(r.model_dump(exclude={"action"}))
 
     # comparisons: ids, arms, status and costs from code; text from the model
     base_comps = json.loads(base_row["comparisons_json"])

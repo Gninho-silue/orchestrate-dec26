@@ -36,8 +36,8 @@ from agent.usage import render_markdown  # noqa: E402
 from agent.vision import load_descriptions  # noqa: E402
 from agent.writer import write_fields  # noqa: E402
 
-# Cerebras list price for gpt-oss-120b, USD per 1M tokens (input, output); confirm on billing.
-DEFAULT_PRICES = ["cerebras/gpt-oss-120b=0.35,0.75"]
+# Cerebras prices, USD per 1M tokens (input, output), as given by the user.
+DEFAULT_PRICES = ["cerebras/gpt-oss-120b=0.35,0.75", "cerebras/inkling-2-small=0.19,1.50"]
 
 
 def read_requests(path: Path) -> list[dict]:
