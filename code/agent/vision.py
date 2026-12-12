@@ -1,0 +1,149 @@
+"""One-time image descriptions with a vision model (Groq, OpenAI-compatible).
+
+    python -m agent.vision                 # dry run: lists images and what is already cached
+    python -m agent.vision --yes           # describe uncached images (calls the API)
+
+Settings (repo-root .env, separate from the main LLM):
+  VISION_API_KEY    Groq API key (GROQ_API_KEY also accepted)
+  VISION_MODEL      a Groq vision model id, e.g. the Llama 4 Scout or Maverick instruct model
+  VISION_BASE_URL   default https://api.groq.com/openai/v1
+  VISION_RPM        client-side request cap, default 10
+
+Each description is cached by the image's SHA-256 under .cache/vision/, so an image is
+described once whatever its path, and reruns make no calls. load_descriptions() reads the
+cache only (never calls the API) and maps dataset media paths to descriptions for the writer.
+Every API call goes into the usage ledger like the main model's calls.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from .config import REPO_ROOT, load_dotenv
+from .data import DATASET_DIR
+from .llm import RateLimiter
+from .usage import UsageLedger
+
+CACHE_DIR = REPO_ROOT / ".cache" / "vision"
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
+PROMPT = (
+    "This image is an ad creative. Describe only what is visible, for a marketer deciding "
+    "what to keep or test: the people (pose, expression, what they hold), the product and "
+    "objects, the setting and background, any on-image text copied exactly, logos, and the "
+    "layout (what is in the foreground and where the eye goes first). No guesses about "
+    "intent or performance. At most 120 words."
+)
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def image_paths(dataset_dir: Path = DATASET_DIR) -> list[str]:
+    """Dataset-relative media paths (as ads.media_path stores them) of every image."""
+    media = Path(dataset_dir) / "media"
+    return sorted(p.relative_to(dataset_dir).as_posix() for p in media.rglob("*")
+                  if p.suffix.lower() in IMAGE_EXT)
+
+
+def cached(media_path: str, dataset_dir: Path = DATASET_DIR) -> dict | None:
+    p = CACHE_DIR / f"{_sha(Path(dataset_dir) / media_path)}.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+def load_descriptions(dataset_dir: Path = DATASET_DIR) -> dict[str, str]:
+    """media_path -> description, from the cache only. Never calls the API."""
+    out = {}
+    for mp in image_paths(dataset_dir):
+        c = cached(mp, dataset_dir)
+        if c:
+            out[mp] = c["description"]
+    return out
+
+
+class VisionClient:
+    def __init__(self, responder=None, usage: UsageLedger | None = None):
+        load_dotenv()
+        self.model = os.environ.get("VISION_MODEL", "").strip()
+        self.base_url = os.environ.get("VISION_BASE_URL", "https://api.groq.com/openai/v1")
+        self.limiter = RateLimiter(float(os.environ.get("VISION_RPM", "10")))
+        self.usage = usage
+        if responder is not None:
+            self._call = responder
+            return
+        key = (os.environ.get("VISION_API_KEY") or os.environ.get("GROQ_API_KEY") or "").strip()
+        if not key or not self.model:
+            raise SystemExit("Set VISION_API_KEY (or GROQ_API_KEY) and VISION_MODEL in .env.")
+        from openai import OpenAI
+
+        client = OpenAI(api_key=key, base_url=self.base_url, timeout=60, max_retries=2)
+
+        def call(data_uri: str):
+            r = client.chat.completions.create(
+                model=self.model, temperature=0, max_tokens=300,
+                messages=[{"role": "user", "content": [
+                    {"type": "text", "text": PROMPT},
+                    {"type": "image_url", "image_url": {"url": data_uri}}]}])
+            u = r.usage
+            return (r.choices[0].message.content or "").strip(), \
+                getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0
+        self._call = call
+
+    def describe(self, media_path: str, dataset_dir: Path = DATASET_DIR) -> dict:
+        path = Path(dataset_dir) / media_path
+        hit = cached(media_path, dataset_dir)
+        if hit:
+            if self.usage:
+                self.usage.record(provider="groq", model=hit["model"], tag=f"vision:{media_path}",
+                                  cached=True, replayed_input_tokens=hit["input_tokens"],
+                                  replayed_output_tokens=hit["output_tokens"])
+            return hit
+        mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+        uri = f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode()}"
+        self.limiter.wait()
+        t0 = time.perf_counter()
+        text, tin, tout = self._call(uri)
+        rec = {"media_path": media_path, "sha256": _sha(path), "model": self.model,
+               "description": text, "input_tokens": tin, "output_tokens": tout}
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        (CACHE_DIR / f"{rec['sha256']}.json").write_text(json.dumps(rec, ensure_ascii=False),
+                                                         encoding="utf-8")
+        if self.usage:
+            self.usage.record(provider="groq", model=self.model, tag=f"vision:{media_path}",
+                              cached=False, ms=round((time.perf_counter() - t0) * 1000),
+                              input_tokens=tin, output_tokens=tout)
+        return rec
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Describe dataset images once, with caching.")
+    ap.add_argument("--yes", action="store_true", help="actually call the vision API")
+    ap.add_argument("--limit", type=int, default=None)
+    args = ap.parse_args(argv)
+    paths = image_paths()[: args.limit]
+    todo = [p for p in paths if not cached(p)]
+    print(f"{len(paths)} images, {len(paths) - len(todo)} cached, {len(todo)} to describe")
+    if not args.yes:
+        for p in todo[:10]:
+            print(f"  would describe {p}")
+        print("dry run: pass --yes to call the vision API")
+        return 0
+    usage = UsageLedger(time.strftime("%Y%m%d-%H%M%S-vision"))
+    vc = VisionClient(usage=usage)
+    print(f"model {vc.model} at {vc.base_url}")
+    for i, p in enumerate(todo, 1):
+        rec = vc.describe(p)
+        print(f"  [{i}/{len(todo)}] {p}: {rec['input_tokens']}/{rec['output_tokens']} tokens")
+    print(f"usage ledger: {usage.path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
