@@ -1,13 +1,13 @@
-"""One-time image descriptions with a vision model (Groq, OpenAI-compatible).
+"""One-time image descriptions with a vision model (any OpenAI-compatible endpoint).
 
     python -m agent.vision                 # dry run: lists images and what is already cached
     python -m agent.vision --yes           # describe uncached images (calls the API)
 
 Settings (repo-root .env, separate from the main LLM):
-  VISION_API_KEY    Groq API key (GROQ_API_KEY also accepted)
-  VISION_MODEL      a Groq vision model id, e.g. the Llama 4 Scout or Maverick instruct model
+  VISION_API_KEY    API key (GROQ_API_KEY also accepted)
+  VISION_MODEL      a vision model id, e.g. inkling-2-small on Cerebras
   VISION_BASE_URL   default https://api.groq.com/openai/v1
-  VISION_RPM        client-side request cap, default 10
+  VISION_RPM        client-side request cap, default 60
 
 Each description is cached by the image's SHA-256 under .cache/vision/, so an image is
 described once whatever its path, and reruns make no calls. load_descriptions() reads the
@@ -38,6 +38,14 @@ PROMPT = (
     "layout (what is in the foreground and where the eye goes first). No guesses about "
     "intent or performance. At most 120 words."
 )
+
+
+def _host_label(base_url: str) -> str:
+    """api.cerebras.ai -> cerebras, api.groq.com -> groq."""
+    from urllib.parse import urlparse
+
+    host = (urlparse(base_url).hostname or "").split(".")
+    return host[-2] if len(host) >= 2 else "vision"
 
 
 def _sha(path: Path) -> str:
@@ -71,7 +79,8 @@ class VisionClient:
         load_dotenv()
         self.model = os.environ.get("VISION_MODEL", "").strip()
         self.base_url = os.environ.get("VISION_BASE_URL", "https://api.groq.com/openai/v1")
-        self.limiter = RateLimiter(float(os.environ.get("VISION_RPM", "10")))
+        self.limiter = RateLimiter(float(os.environ.get("VISION_RPM", "60")))
+        self.provider = _host_label(self.base_url)
         self.usage = usage
         if responder is not None:
             self._call = responder
@@ -84,8 +93,10 @@ class VisionClient:
         client = OpenAI(api_key=key, base_url=self.base_url, timeout=60, max_retries=2)
 
         def call(data_uri: str):
+            # Reasoning models (inkling-2-small) spend tokens thinking first: low effort and a
+            # roomy cap, or the answer is cut off empty (finish_reason "length").
             r = client.chat.completions.create(
-                model=self.model, temperature=0, max_tokens=300,
+                model=self.model, temperature=0, max_tokens=3000, reasoning_effort="low",
                 messages=[{"role": "user", "content": [
                     {"type": "text", "text": PROMPT},
                     {"type": "image_url", "image_url": {"url": data_uri}}]}])
@@ -99,7 +110,7 @@ class VisionClient:
         hit = cached(media_path, dataset_dir)
         if hit:
             if self.usage:
-                self.usage.record(provider="groq", model=hit["model"], tag=f"vision:{media_path}",
+                self.usage.record(provider=self.provider, model=hit["model"], tag=f"vision:{media_path}",
                                   cached=True, replayed_input_tokens=hit["input_tokens"],
                                   replayed_output_tokens=hit["output_tokens"])
             return hit
@@ -108,13 +119,19 @@ class VisionClient:
         self.limiter.wait()
         t0 = time.perf_counter()
         text, tin, tout = self._call(uri)
+        if not text:  # never cache an empty answer; a rerun will try again
+            if self.usage:
+                self.usage.record(provider=self.provider, model=self.model,
+                                  tag=f"vision:{media_path}", cached=False, error="empty",
+                                  input_tokens=tin, output_tokens=tout)
+            raise RuntimeError(f"empty description for {media_path}")
         rec = {"media_path": media_path, "sha256": _sha(path), "model": self.model,
                "description": text, "input_tokens": tin, "output_tokens": tout}
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         (CACHE_DIR / f"{rec['sha256']}.json").write_text(json.dumps(rec, ensure_ascii=False),
                                                          encoding="utf-8")
         if self.usage:
-            self.usage.record(provider="groq", model=self.model, tag=f"vision:{media_path}",
+            self.usage.record(provider=self.provider, model=self.model, tag=f"vision:{media_path}",
                               cached=False, ms=round((time.perf_counter() - t0) * 1000),
                               input_tokens=tin, output_tokens=tout)
         return rec
@@ -126,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Describe dataset images once, with caching.")
     ap.add_argument("--yes", action="store_true", help="actually call the vision API")
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--show", action="store_true", help="print each new description")
     args = ap.parse_args(argv)
     paths = image_paths()[: args.limit]
     todo = [p for p in paths if not cached(p)]
@@ -139,8 +157,14 @@ def main(argv: list[str] | None = None) -> int:
     vc = VisionClient(usage=usage)
     print(f"model {vc.model} at {vc.base_url}")
     for i, p in enumerate(todo, 1):
-        rec = vc.describe(p)
+        try:
+            rec = vc.describe(p)
+        except RuntimeError as exc:
+            print(f"  [{i}/{len(todo)}] {exc}")
+            continue
         print(f"  [{i}/{len(todo)}] {p}: {rec['input_tokens']}/{rec['output_tokens']} tokens")
+        if args.show:
+            print(f"    {rec['description']}")
     print(f"usage ledger: {usage.path}")
     return 0
 

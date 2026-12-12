@@ -21,6 +21,7 @@ import csv
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parent
@@ -79,41 +80,77 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_llm:
         client, usage, log = make_client()
         run_dir = usage.path.parent
-        print(f"run {log.run_id}: model {client.s.model}, rpm {client.s.rpm}", flush=True)
+        print(f"run {log.run_id}: model {client.s.model}, rpm {client.s.rpm}, "
+              f"workers {client.s.workers}", flush=True)
     else:
         run_dir = REPO_ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S-nollm")
         run_dir.mkdir(parents=True, exist_ok=True)
 
     media_notes = load_descriptions()  # cache only; agent.vision --yes fills it
+    use_writer = client is not None and not args.no_writer
+
+    def process(ev, amb) -> dict:
+        """Model calls and engine for one case. Thread-safe: no database access here."""
+        if amb and client is not None:
+            dec = adjudicate(ev, amb, client)
+        else:
+            dec = default_decisions(ev)
+        row, plan = build_row(ev, dec)
+        writer_flags: list[str] = []
+        written = False
+        if use_writer:
+            fields, writer_flags = write_fields(ev, plan, dec, client, row, media_notes)
+            row.update(fields)
+            written = bool(fields)
+        trace = {
+            "case_id": ev.case.case_id, "ambiguities": sorted({a.kind for a in amb}),
+            "source": dec.source, "flags": dec.flags, "writer_flags": writer_flags,
+            "changes": diff_from_defaults(ev, dec) if dec.source == "adjudicator" else [],
+            "allocations": row["allocations_json"],
+            "unallocated_budget_usd": row["unallocated_budget_usd"],
+        }
+        return {"row": row, "trace": trace, "written": written,
+                "adjudicated": bool(amb and client is not None),
+                "fallback": any(f.startswith("fallback") for f in dec.flags)}
+
+    def safe_process(ev, amb) -> dict:
+        try:
+            return process(ev, amb)
+        except Exception as exc:  # never lose a row: deterministic baseline instead
+            dec = default_decisions(ev)
+            row, _ = build_row(ev, dec)
+            flag = f"error: {type(exc).__name__}: {str(exc)[:200]}; baseline row kept"
+            return {"row": row, "written": False, "adjudicated": False, "fallback": True,
+                    "trace": {"case_id": ev.case.case_id,
+                              "ambiguities": sorted({a.kind for a in amb}),
+                              "source": "default", "flags": [flag], "writer_flags": [],
+                              "changes": [], "allocations": row["allocations_json"],
+                              "unallocated_budget_usd": row["unallocated_budget_usd"]}}
+
+    # Evidence is gathered on this thread (the SQLite connection is shared); model calls
+    # run in a pool of WORKERS threads under the client's rate limiter.
+    cases = []
+    for req in requests:
+        ev = gather_candidates(Case.from_row(req), db)
+        cases.append((ev, find_ambiguities(ev)))
     t0 = time.time()
-    rows, fallbacks, adjudicated, written = [], 0, 0, 0
+    workers = max(1, client.s.workers) if client is not None else 1
+    results: list[dict | None] = [None] * len(cases)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(safe_process, ev, amb): i for i, (ev, amb) in enumerate(cases)}
+        for done, fut in enumerate(as_completed(futures), 1):
+            results[futures[fut]] = fut.result()
+            if client is not None and done % 25 == 0:
+                fb = sum(r["fallback"] for r in results if r)
+                print(f"  {done}/{len(cases)} cases, {fb} fallbacks, "
+                      f"{time.time() - t0:.0f}s", flush=True)
+    rows = [r["row"] for r in results]
+    adjudicated = sum(r["adjudicated"] for r in results)
+    fallbacks = sum(r["fallback"] for r in results)
+    written = sum(r["written"] for r in results)
     with open(run_dir / "decisions.jsonl", "w", encoding="utf-8", newline="\n") as trace:
-        for i, req in enumerate(requests, 1):
-            ev = gather_candidates(Case.from_row(req), db)
-            amb = find_ambiguities(ev)
-            if amb and client is not None:
-                dec = adjudicate(ev, amb, client)
-                adjudicated += 1
-                fallbacks += any(f.startswith("fallback") for f in dec.flags)
-            else:
-                dec = default_decisions(ev)
-            row, plan = build_row(ev, dec)
-            writer_flags: list[str] = []
-            if client is not None and not args.no_writer:
-                fields, writer_flags = write_fields(ev, plan, dec, client, row, media_notes)
-                row.update(fields)
-                written += bool(fields)
-            rows.append(row)
-            trace.write(json.dumps({
-                "case_id": ev.case.case_id, "ambiguities": sorted({a.kind for a in amb}),
-                "source": dec.source, "flags": dec.flags, "writer_flags": writer_flags,
-                "changes": diff_from_defaults(ev, dec) if dec.source == "adjudicator" else [],
-                "allocations": row["allocations_json"],
-                "unallocated_budget_usd": row["unallocated_budget_usd"],
-            }, ensure_ascii=False) + "\n")
-            if client is not None and i % 25 == 0:
-                print(f"  {i}/{len(requests)} cases, {adjudicated} adjudicated, "
-                      f"{fallbacks} fallbacks, {time.time() - t0:.0f}s", flush=True)
+        for r in results:
+            trace.write(json.dumps(r["trace"], ensure_ascii=False) + "\n")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8", newline="") as fh:

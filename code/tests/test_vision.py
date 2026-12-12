@@ -32,3 +32,11 @@ def test_dry_run_makes_no_calls(tmp_cache, capsys, monkeypatch):
     monkeypatch.setattr(vision, "VisionClient", lambda *a, **k: pytest.fail("no client in dry run"))
     assert vision.main([]) == 0
     assert "dry run" in capsys.readouterr().out
+
+
+def test_empty_answer_is_not_cached(tmp_cache):
+    vc = vision.VisionClient(responder=lambda uri: ("", 288, 3000))
+    mp = vision.image_paths()[0]
+    with pytest.raises(RuntimeError):
+        vc.describe(mp)
+    assert vision.cached(mp) is None
