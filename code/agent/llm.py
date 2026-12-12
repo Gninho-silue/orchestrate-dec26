@@ -323,7 +323,9 @@ class LLMClient:
 
     def _record(self, tag: str, **fields: Any) -> None:
         if self.usage is not None:
-            self.usage.record(provider=self.s.provider, model=self.s.model, tag=tag, **fields)
+            self.usage.record(provider=provider_label(self.s), model=self.s.model, tag=tag,
+                              **fields)
+
 
     def structured(self, system: str, user: str | list[dict], model: type[T],
                    name: str = "submit", description: str = "Submit the final answer.",
@@ -368,3 +370,14 @@ def _jsonable(o: Any) -> Any:
     if isinstance(o, ToolCall):
         return asdict(o)
     return str(o)
+
+
+def provider_label(s: Settings) -> str:
+    """Who serves the model: the base-URL host name (api.cerebras.ai -> cerebras), else the SDK."""
+    if s.base_url:
+        from urllib.parse import urlparse
+
+        host = (urlparse(s.base_url).hostname or "").split(".")
+        if len(host) >= 2:
+            return host[-2]
+    return s.provider

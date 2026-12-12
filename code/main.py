@@ -2,15 +2,23 @@
 
     python code/main.py                       # 500 scored requests -> <repo>/output.csv
     python code/main.py --requests dataset/sample_marketing_requests.csv --out runs/sample.csv
+    python code/main.py --no-llm              # deterministic baseline, no model calls
 
-Current mode is the no-LLM safety-net baseline: default decisions (DATA_NOTES.md
-rules) and factual text built from engine data. Output is UTF-8 with LF line
-endings and compact single-line JSON cells.
+Per case: gather evidence; if find_ambiguities() is non-empty, the LLM adjudicator decides
+the ambiguous records (validated, with fallback to defaults); otherwise default decisions.
+The engine then computes every number. Output is UTF-8 with LF line endings and compact
+single-line JSON cells.
+
+Each run writes, under runs/<run_id>/:
+  decisions.jsonl   one line per case: ambiguity kinds, decision source, flags, changes
+  usage.jsonl       one line per model call (see agent/usage.py)
+  usage_report.md   token and cost summary for the run
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import sys
 import time
 from pathlib import Path
@@ -19,13 +27,28 @@ CODE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CODE_DIR.parent
 sys.path.insert(0, str(CODE_DIR))
 
+from agent.adjudicate import adjudicate, diff_from_defaults, make_client  # noqa: E402
+from agent.adjudicator import default_decisions, find_ambiguities  # noqa: E402
 from agent.baseline import OUTPUT_COLUMNS, build_row  # noqa: E402
 from agent.engine import Case, gather_candidates, get_db  # noqa: E402
+from agent.usage import render_markdown  # noqa: E402
+
+# Cerebras list price for gpt-oss-120b, USD per 1M tokens (input, output); confirm on billing.
+DEFAULT_PRICES = ["cerebras/gpt-oss-120b=0.35,0.75"]
 
 
 def read_requests(path: Path) -> list[dict]:
     with open(path, encoding="utf-8", newline="") as fh:
         return list(csv.DictReader(fh))
+
+
+def parse_prices(values: list[str]) -> dict[str, tuple[float, float]]:
+    prices = {}
+    for p in values:
+        name, _, vals = p.partition("=")
+        pin, pout = (float(v) for v in vals.split(","))
+        prices[name] = (pin, pout)
+    return prices
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,6 +57,10 @@ def main(argv: list[str] | None = None) -> int:
                     default=REPO_ROOT / "dataset" / "marketing_requests.csv")
     ap.add_argument("--out", type=Path, default=REPO_ROOT / "output.csv")
     ap.add_argument("--limit", type=int, default=None, help="only the first N requests")
+    ap.add_argument("--no-llm", action="store_true", help="default decisions only, no model calls")
+    ap.add_argument("--price", action="append", default=None,
+                    help="provider/model=IN,OUT in USD per 1M tokens (repeatable); "
+                         f"default {DEFAULT_PRICES[0]}")
     args = ap.parse_args(argv)
 
     header_file = REPO_ROOT / "dataset" / "output.csv"
@@ -44,19 +71,54 @@ def main(argv: list[str] | None = None) -> int:
 
     requests = read_requests(args.requests)[: args.limit]
     db = get_db()
+    client = usage = None
+    if not args.no_llm:
+        client, usage, log = make_client()
+        run_dir = usage.path.parent
+        print(f"run {log.run_id}: model {client.s.model}, rpm {client.s.rpm}", flush=True)
+    else:
+        run_dir = REPO_ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S-nollm")
+        run_dir.mkdir(parents=True, exist_ok=True)
+
     t0 = time.time()
-    rows = []
-    for req in requests:
-        ev = gather_candidates(Case.from_row(req), db)
-        row, _plan = build_row(ev)
-        rows.append(row)
+    rows, fallbacks, adjudicated = [], 0, 0
+    with open(run_dir / "decisions.jsonl", "w", encoding="utf-8", newline="\n") as trace:
+        for i, req in enumerate(requests, 1):
+            ev = gather_candidates(Case.from_row(req), db)
+            amb = find_ambiguities(ev)
+            if amb and client is not None:
+                dec = adjudicate(ev, amb, client)
+                adjudicated += 1
+                fallbacks += any(f.startswith("fallback") for f in dec.flags)
+            else:
+                dec = default_decisions(ev)
+            row, plan = build_row(ev, dec)
+            rows.append(row)
+            trace.write(json.dumps({
+                "case_id": ev.case.case_id, "ambiguities": sorted({a.kind for a in amb}),
+                "source": dec.source, "flags": dec.flags,
+                "changes": diff_from_defaults(ev, dec) if dec.source == "adjudicator" else [],
+                "allocations": row["allocations_json"],
+                "unallocated_budget_usd": row["unallocated_budget_usd"],
+            }, ensure_ascii=False) + "\n")
+            if client is not None and i % 25 == 0:
+                print(f"  {i}/{len(requests)} cases, {adjudicated} adjudicated, "
+                      f"{fallbacks} fallbacks, {time.time() - t0:.0f}s", flush=True)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=header, lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
-    print(f"wrote {len(rows)} rows to {args.out} in {time.time() - t0:.1f}s")
+    print(f"wrote {len(rows)} rows to {args.out} in {time.time() - t0:.1f}s "
+          f"({adjudicated} adjudicated, {fallbacks} fallbacks)")
+
+    if usage is not None:
+        md = render_markdown(usage.records, len(requests),
+                             parse_prices(args.price or DEFAULT_PRICES))
+        (run_dir / "usage_report.md").write_text(md, encoding="utf-8", newline="\n")
+        print(f"usage report: {run_dir / 'usage_report.md'}")
+    print(f"decision trace: {run_dir / 'decisions.jsonl'}")
     return 0
 
 

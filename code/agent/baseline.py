@@ -50,11 +50,12 @@ def mmss(ms: int) -> str:
 # --------------------------------------------------------------------------- decisions
 
 
-def baseline_decisions(ev: CaseEvidence) -> Decisions:
-    """Default rules, plus a per-arm test price when the question states one plainly."""
-    dec = default_decisions(ev)
+def baseline_decisions(ev: CaseEvidence, dec: Decisions | None = None) -> Decisions:
+    """Given (or default) decisions, plus a per-arm test price when the question states one
+    plainly and no price was found otherwise."""
+    dec = dec.model_copy(deep=True) if dec is not None else default_decisions(ev)
     m = _PER_ARM.search(ev.case.question)
-    if m:
+    if m and dec.params.test_price_per_arm_usd is None:
         dec.params.test_price_per_arm_usd = Quoted(value=float(m.group(1)), quote=m.group(0))
     return dec
 
@@ -279,8 +280,8 @@ def rationale(ev: CaseEvidence, plan: Plan) -> str:
     return " ".join(parts)
 
 
-def build_row(ev: CaseEvidence) -> tuple[dict, Plan]:
-    dec = baseline_decisions(ev)
+def build_row(ev: CaseEvidence, dec: Decisions | None = None) -> tuple[dict, Plan]:
+    dec = baseline_decisions(ev, dec)
     plan = compute_plan(ev, dec)
     creative, creative_refs = creative_recommendations(ev, plan)
     comps, comp_refs = comparisons(ev, plan, dec)

@@ -20,7 +20,7 @@ def db():
 @pytest.fixture(scope="module")
 def sample_baseline(tmp_path_factory):
     out = tmp_path_factory.mktemp("out") / "sample_baseline.csv"
-    assert main_mod.main(["--requests", str(SAMPLE_REQ), "--out", str(out)]) == 0
+    assert main_mod.main(["--requests", str(SAMPLE_REQ), "--out", str(out), "--no-llm"]) == 0
     return out
 
 

@@ -118,6 +118,22 @@ def render_markdown(records: list[dict[str, Any]], n_requests: int,
               f"{'not priced' if total_cost is None else f'${total_cost:.4f}'}",
               f"- Estimated cost per request: "
               f"{'not priced' if total_cost is None else f'${total_cost / n:.6f}'}"]
+    rin = sum(m["input_tokens"] + m["replayed_input_tokens"] for m in per.values())
+    rout = sum(m["output_tokens"] + m["replayed_output_tokens"] for m in per.values())
+    full_cost: float | None = 0.0
+    for name, m in per.items():
+        if name not in prices:
+            full_cost = None
+            break
+        pin, pout = prices[name]
+        full_cost += ((m["input_tokens"] + m["replayed_input_tokens"]) / 1e6 * pin
+                      + (m["output_tokens"] + m["replayed_output_tokens"]) / 1e6 * pout)
+    if tot["cached_calls"]:
+        lines += ["", f"Tokens to produce this output, counting the original calls behind "
+                      f"{tot['cached_calls']} cached replays: {rin + rout:,} "
+                      f"({rin:,} input, {rout:,} output), "
+                      f"{(rin + rout) / n:,.1f} per request; estimated cost "
+                      f"{'not priced' if full_cost is None else f'${full_cost:.4f}'}."]
     if prices:
         lines += ["", "Prices used (USD per 1M tokens, input / output): "
                   + "; ".join(f"{k} {a} / {b}" for k, (a, b) in prices.items())]
