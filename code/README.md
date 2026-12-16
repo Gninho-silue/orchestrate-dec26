@@ -60,7 +60,7 @@ request ──> engine.gather_candidates ──> adjudicator.find_ambiguities
 ```
 
 1. **Deterministic engine** (`agent/engine.py`). It loads the case's scopes, ads, deliveries, reports, ad limits, A/B arms and campaign brief. It uses only records reported on or before `as_of`, then computes metrics and a greedy allocation over (ad, scope) pairs.
-   - The rules are written down in [DATA_NOTES.md](DATA_NOTES.md), each with the sample case that proves it: inclusive cutoff, pending rows stay pending, the scope cap covers the sum of its pairs, the ad limit caps its pair, a $0 limit passes room to the next ad, an indivisible booking is all-or-nothing, and rounding.
+   - The rules are written down in [DATA_NOTES.md](DATA_NOTES.md), with the sample case behind each proven rule and a separate list of unproven ones: inclusive cutoff, pending rows stay pending, the scope cap covers the sum of its pairs, the ad limit caps its pair, a $0 limit passes room to the next ad, and rounding.
    - With default decisions, the engine reproduces all 37 worked sample plans exactly (`tests/test_samples.py`).
 2. **Adjudicator** (`agent/adjudicator.py`, `agent/adjudicate.py`). It runs only when `find_ambiguities` finds something; 253 of the 500 cases qualify. The model sees the request, the question, the ambiguous records with their free-text labels and the rules. It returns structured decisions:
    - keep or exclude a record;
@@ -74,7 +74,7 @@ request ──> engine.gather_candidates ──> adjudicator.find_ambiguities
    - It never lets a pending row be excluded.
    - It sets indivisible bookings to all-or-nothing itself.
    - It falls back to the default rules, with a flag, when the result fails validation. That happened in 1 case of the submitted run.
-3. **Engine allocation.** The engine recomputes the plan from the merged decisions. The model never states a number that reaches the CSV.
+3. **Engine allocation.** The engine recomputes the plan from the merged decisions. The model never sets a metric or allocation directly. Values it extracts, such as unit values and test prices, must be backed by a verbatim quote.
 4. **Writer** (`agent/writer.py`). The writer gets a fact sheet built from the plan and returns creative recommendations, comparison text, proposed-test designs and the rationale. Code checks each piece:
    - Every number must appear in the facts; a rationale sentence with any other number is dropped.
    - Ad ids, source ids, video segment windows and quoted copy must exist.
@@ -121,12 +121,12 @@ The submitted run scores 463 PASS, 37 WARN (36 writer flags and 1 fallback) and 
 - The rules reproduce the 37 worked sample plans. `evaluation.md` records 37/37 agreement on allocations, unallocated budget, metrics and analyzed comparisons, and the evaluator passes `sample_output.csv` itself (`tests/test_evaluation.py`).
 - Tests inject violations and require them to be caught: a scope cap, an ineligible scope, an ad cap, the unallocated sum, an unfunded failing pair, a malformed JSON cell, a missing case and evidence after the cutoff (`tests/test_output.py`), plus a wrong metric value (`tests/test_evaluation.py`).
 
-The 46 decisions that first differed from the defaults were reviewed by hand. That review led to the media-aware limit checks and the all-or-nothing rule.
+The 46 cases whose decisions first differed from the defaults were reviewed with Claude Code. That review led to the media-aware limit checks and the all-or-nothing rule.
 
 ## Cost and reproducibility
 
 - **Cost.** A full run from an empty cache costs about **$1.31**: $1.26 for gpt-oss-120b (about 2.80M tokens over 799 calls) plus $0.05 for the one-time image descriptions with inkling-2-small. Prices are $0.35/$0.75 and $0.19/$1.50 per 1M input/output tokens. The figure is measured from the original calls behind run `20261212-215751-e941f9`, which produced the submitted CSV from a warm cache and made 0 paid calls. Details are in `evaluation/usage_report.md`.
-- **Wall-clock time.** About 1 minute at WORKERS=6 and LLM_RPM=200.
+- **Wall-clock time.** About 4 minutes for a nearly uncached run at WORKERS=6 and LLM_RPM=200, plus about 3 minutes to describe the images the first time. Cached reruns take under a minute.
 - **Nondeterminism.** Calls use temperature 0, and every response is cached on disk by request hash in `.cache/llm/`, so a warm rerun reproduces `output.csv` exactly. The provider does not guarantee identical completions, so a cold rerun can word the text fields differently.
   - Allocations and metrics are computed by the engine. They change only if the adjudicator decides an ambiguous record differently, which affects at most the 253 adjudicated cases.
   - Development reruns did change some of those decisions, which is why validation, the all-or-nothing rule and the pending-row guard are in code rather than in the prompt.
