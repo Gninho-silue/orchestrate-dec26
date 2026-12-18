@@ -4,7 +4,14 @@ This agent recommends ad budget allocations for the HackerRank Orchestrate Decem
 
 ## Setup
 
-You need Python 3.11 or later; development used 3.13. Run these commands from the repository root, with `dataset/` next to `code/`:
+You need Python 3.11 or later; development used 3.13. Two layouts work:
+
+- **Repository:** run from the repository root, with `dataset/` next to `code/`, as `python code/main.py`.
+- **Unpacked `code.zip`:** the zip holds the contents of `code/`. Put `dataset/` next to `main.py` and run `python main.py` from that folder.
+
+Elsewhere, pass `--data-dir PATH` or set `DATA_DIR`. If no dataset is found, the run stops and lists every place it looked. `output.csv`, `runs/`, `.cache/` and `.env` live in the folder that holds `dataset/`.
+
+Setup in the repository layout (in the unpacked zip, drop the `code/` prefix):
 
 ```bash
 python -m venv .venv
@@ -30,7 +37,7 @@ Set these values in the repository-root `.env`. Real environment variables take 
 python code/main.py
 ```
 
-This one command reads `dataset/marketing_requests.csv` and describes any image that is not cached yet. It then runs all 500 cases and writes `output.csv` at the repository root. It also writes `runs/<run_id>/` with:
+This one command reads `dataset/marketing_requests.csv` and describes any image that is not cached yet. It then runs all 500 cases and validates the rows (see Validator below). Only then does it write `output.csv` at the repository root. It also writes `runs/<run_id>/` with:
 
 - `decisions.jsonl`: one line per case, covering the ambiguity kinds, the decision source, flags and the changes from the default rules;
 - `usage.jsonl`: one line per model call;
@@ -41,9 +48,10 @@ Other commands:
 
 ```bash
 python code/main.py --no-llm          # deterministic baseline: default rules, template text, no calls
+python code/main.py --data-dir PATH   # dataset elsewhere (or set DATA_DIR)
 cd code; python -m agent.validate_output ..\output.csv     # validator (defaults to the 500 scored requests)
 python code/evaluation/main.py        # writes code/evaluation/evaluation.md
-python -m pytest code                 # 49 offline tests, no model calls
+python -m pytest code                 # 60 offline tests, no model calls
 ```
 
 ## Architecture
@@ -83,6 +91,8 @@ request ──> engine.gather_candidates ──> adjudicator.find_ambiguities
    - A field that fails its checks is replaced by the deterministic template text.
 5. **Vision** (`agent/vision.py`). Each of the 60 images is described once by `inkling-2-small` and cached by SHA-256 under `.cache/vision/`. The descriptions go to the writer, and to the adjudicator when a limit note sets a creative requirement such as "artwork must show…" or "body copy in Telugu". The 28 videos are not described. The adjudicator is told not to block a video on a visual requirement it cannot check.
 6. **Validator** (`agent/validate_output.py`). It checks the header, the row count and case_id coverage, that every JSON cell is an array of objects, and eligibility. It also checks scope and ad caps, budget, the unallocated sum, metric shapes and `meets_limit`, that funded pairs pass, the comparison shapes, and that no evidence is reported after the cutoff. The submitted file passes: 0 errors, 0 warnings.
+   - `main.py` enforces the validator. It writes the rows to a temporary file and validates them, and replaces `output.csv` only when there are no errors.
+   - On failure it prints `VALIDATION FAILED` with the error counts and the first errors. It saves the rejected rows as `output.invalid.csv`, leaves any existing `output.csv` untouched and exits with status 1.
 
 ## Comparisons and proposed tests
 

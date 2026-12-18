@@ -12,3 +12,6 @@ agent-trace.zip
 log.txt
 submission-stage/
 code.prev.zip
+# a run whose rows fail validation keeps them here instead of output.csv
+*.invalid.csv
+*.csv.tmp

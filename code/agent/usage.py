@@ -16,14 +16,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .config import REPO_ROOT
-
-RUNS_DIR = REPO_ROOT / "runs"
+from .config import work_root
 
 
 class UsageLedger:
-    def __init__(self, run_id: str, root: Path = RUNS_DIR):
+    def __init__(self, run_id: str, root: Path | None = None):
         self.run_id = run_id
+        root = root if root is not None else work_root() / "runs"
         self.path = Path(root) / run_id / "usage.jsonl"
         self.all_path = Path(root) / "usage_all.jsonl"
         self.path.parent.mkdir(parents=True, exist_ok=True)

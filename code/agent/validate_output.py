@@ -23,7 +23,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .data import DATASET_DIR, load_db
+from .data import DatasetNotFoundError, dataset_dir, load_db, set_dataset_dir
 from .engine import Case, gather_candidates, select_ad_limit
 
 JSON_COLUMNS = ["allocations_json", "decision_metrics_json", "creative_recommendations_json",
@@ -53,7 +53,12 @@ def _str_list(x) -> bool:
     return isinstance(x, list) and all(isinstance(i, str) for i in x)
 
 
-def validate(path: Path, requests_path: Path, db=None) -> Report:
+def validate(path: Path, requests_path: Path | None = None, db=None,
+             requests: list[dict] | None = None) -> Report:
+    """Check a CSV against the contract and the requests it answers.
+
+    `requests` (rows as dicts) overrides `requests_path`, e.g. for a --limit run.
+    """
     rep = Report()
     db = db or load_db()
     raw = path.read_bytes()
@@ -66,15 +71,18 @@ def validate(path: Path, requests_path: Path, db=None) -> Report:
     rep.check("line_endings", b"\r\n" not in raw, "file uses CRLF line endings, expected LF",
               warn=True)
 
-    with open(DATASET_DIR / "output.csv", encoding="utf-8", newline="") as fh:
+    with open(dataset_dir() / "output.csv", encoding="utf-8", newline="") as fh:
         header = next(csv.reader(fh))
     reader = csv.DictReader(text.splitlines(keepends=True))
     rep.check("header", reader.fieldnames == header,
               f"header {reader.fieldnames} != published {header}")
     rows = list(reader)
 
-    with open(requests_path, encoding="utf-8", newline="") as fh:
-        requests = {r["case_id"]: r for r in csv.DictReader(fh)}
+    if requests is None:
+        with open(requests_path or dataset_dir() / "marketing_requests.csv",
+                  encoding="utf-8", newline="") as fh:
+            requests = list(csv.DictReader(fh))
+    requests = {r["case_id"]: r for r in requests}
     ids = [r.get("case_id") for r in rows]
     dup = [k for k, v in Counter(ids).items() if v > 1]
     rep.check("row_count", len(rows) == len(requests),
@@ -247,9 +255,18 @@ def _future_ids(ev) -> set[str]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Validate an output CSV.")
     ap.add_argument("csv", type=Path)
-    ap.add_argument("--requests", type=Path, default=DATASET_DIR / "marketing_requests.csv")
+    ap.add_argument("--requests", type=Path, default=None,
+                    help="request CSV (default: <dataset>/marketing_requests.csv)")
+    ap.add_argument("--data-dir", type=Path, default=None,
+                    help="dataset folder (default: DATA_DIR, then dataset/ beside or above code)")
     ap.add_argument("--max-lines", type=int, default=15, help="messages shown per kind")
     args = ap.parse_args(argv)
+    try:
+        set_dataset_dir(args.data_dir)
+    except DatasetNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    args.requests = args.requests or dataset_dir() / "marketing_requests.csv"
     rep = validate(args.csv, args.requests)
     print(f"{args.csv} against {args.requests.name}")
     print(f"checks run: {sum(rep.checks.values())} across {len(rep.checks)} kinds")
