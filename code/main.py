@@ -23,18 +23,22 @@ import json
 import os
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parent
-REPO_ROOT = CODE_DIR.parent
 sys.path.insert(0, str(CODE_DIR))
 
 from agent.adjudicate import adjudicate, diff_from_defaults, make_client  # noqa: E402
 from agent.adjudicator import default_decisions, find_ambiguities  # noqa: E402
 from agent.baseline import OUTPUT_COLUMNS, build_row  # noqa: E402
+from agent.data import (  # noqa: E402
+    DatasetNotFoundError, dataset_dir, set_dataset_dir, work_root,
+)
 from agent.engine import Case, gather_candidates, get_db  # noqa: E402
 from agent.usage import render_markdown  # noqa: E402
+from agent.validate_output import validate  # noqa: E402
 from agent.vision import VisionClient, cached, image_paths, load_descriptions  # noqa: E402
 from agent.writer import write_fields  # noqa: E402
 
@@ -75,9 +79,13 @@ def describe_missing_images(usage) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--requests", type=Path,
-                    default=REPO_ROOT / "dataset" / "marketing_requests.csv")
-    ap.add_argument("--out", type=Path, default=REPO_ROOT / "output.csv")
+    ap.add_argument("--requests", type=Path, default=None,
+                    help="request CSV (default: <dataset>/marketing_requests.csv)")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="output CSV (default: output.csv beside dataset/)")
+    ap.add_argument("--data-dir", type=Path, default=None,
+                    help="dataset folder (default: $DATA_DIR, then dataset/ next to main.py, "
+                         "then dataset/ next to code/)")
     ap.add_argument("--limit", type=int, default=None, help="only the first N requests")
     ap.add_argument("--no-llm", action="store_true", help="default decisions only, no model calls")
     ap.add_argument("--no-writer", action="store_true",
@@ -89,7 +97,16 @@ def main(argv: list[str] | None = None) -> int:
                          f"default {DEFAULT_PRICES[0]}")
     args = ap.parse_args(argv)
 
-    header_file = REPO_ROOT / "dataset" / "output.csv"
+    try:
+        set_dataset_dir(args.data_dir)
+    except DatasetNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    root = work_root()
+    args.requests = args.requests or dataset_dir() / "marketing_requests.csv"
+    args.out = args.out or root / "output.csv"
+
+    header_file = dataset_dir() / "output.csv"
     with open(header_file, encoding="utf-8", newline="") as fh:
         header = next(csv.reader(fh))
     if header != OUTPUT_COLUMNS:
@@ -104,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"run {log.run_id}: model {client.s.model}, rpm {client.s.rpm}, "
               f"workers {client.s.workers}", flush=True)
     else:
-        run_dir = REPO_ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S-nollm")
+        run_dir = root / "runs" / time.strftime("%Y%m%d-%H%M%S-nollm")
         run_dir.mkdir(parents=True, exist_ok=True)
 
     if client is not None and not args.no_vision:
@@ -175,20 +192,42 @@ def main(argv: list[str] | None = None) -> int:
         for r in results:
             trace.write(json.dumps(r["trace"], ensure_ascii=False) + "\n")
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.out, "w", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=header, lineterminator="\n")
-        w.writeheader()
-        w.writerows(rows)
-    print(f"wrote {len(rows)} rows to {args.out} in {time.time() - t0:.1f}s "
-          f"({adjudicated} adjudicated, {fallbacks} fallbacks, {written} written by the model)")
-
-    if usage is not None:
+    if usage is not None:  # written whatever the validation result: the calls were made
         md = render_markdown(usage.records, len(requests),
                              parse_prices(args.price or DEFAULT_PRICES))
         (run_dir / "usage_report.md").write_text(md, encoding="utf-8", newline="\n")
         print(f"usage report: {run_dir / 'usage_report.md'}")
+
+    # Enforced final validation: the rows go to a temporary file, which replaces the output
+    # only if the validator finds no errors. A failing run keeps any previous output.csv,
+    # saves its rows as <name>.invalid.csv for inspection and exits non-zero.
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = args.out.with_name(args.out.name + ".tmp")
+    invalid = args.out.with_name(args.out.stem + ".invalid.csv")
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=header, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    rep = validate(tmp, db=db, requests=requests)
     print(f"decision trace: {run_dir / 'decisions.jsonl'}")
+    if rep.errors:
+        os.replace(tmp, invalid)
+        kinds = Counter(m.split("]")[0][1:] for m in rep.errors)
+        print(f"VALIDATION FAILED: {len(rep.errors)} error(s) in {len(rows)} rows "
+              f"({', '.join(f'{k} {n}' for k, n in kinds.most_common())}).\n"
+              f"{args.out} was NOT written; the rejected rows are in {invalid}.",
+              file=sys.stderr)
+        for m in rep.errors[:10]:
+            print(f"  {m}", file=sys.stderr)
+        return 1
+    os.replace(tmp, args.out)
+    if invalid.exists():
+        invalid.unlink()  # stale rejects from an earlier failed run
+    print(f"validation: PASS ({sum(rep.checks.values())} checks, "
+          f"{len(rep.warnings)} warning(s))")
+    print(f"wrote {len(rows)} rows to {args.out} in {time.time() - t0:.1f}s "
+          f"({adjudicated} adjudicated, {fallbacks} fallbacks, {written} written by the model)")
+
     return 0
 
 

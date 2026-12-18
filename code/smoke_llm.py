@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from agent.config import REPO_ROOT, load_settings  # noqa: E402
+from agent.config import load_settings, work_root  # noqa: E402
 from agent.llm import LLMClient  # noqa: E402
 from agent.run_log import RunLog  # noqa: E402
 from agent.usage import UsageLedger  # noqa: E402
@@ -22,7 +22,7 @@ from agent.usage import UsageLedger  # noqa: E402
 
 def main() -> int:
     s = dataclasses.replace(load_settings(), cache_dir=None)
-    log = RunLog(root=REPO_ROOT / "runs", echo=False)
+    log = RunLog(root=work_root() / "runs", echo=False)
     usage = UsageLedger(log.run_id)
     client = LLMClient(s, log, usage=usage)
     print(f"provider={s.provider} model={s.model} base_url={s.base_url} rpm={s.rpm}")

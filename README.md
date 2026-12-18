@@ -40,6 +40,16 @@ request ──> engine (records visible at as_of) ──> ambiguous records?
 2. **Keep the code surface smaller.** Exploration scripts and many modules built in 24 hours make the code harder to review. I would remove what the final run does not use before packaging.
 3. **Rehearse the explanation.** The interview was the weakest part. Building a system and explaining its trade-offs clearly under time pressure are two different skills, and both count.
 
+## Post-hackathon fixes
+
+After the challenge, the jury reported that the packaged entry point did not start reliably, and pointed to a citation-matching expression. I could not reproduce a regex failure: every expression compiles, and the packaged code started and completed on Python 3.10–3.14, on Windows and Linux. I did find two real startup problems, and the jury also noted that final validation was documented but not enforced. All three are fixed:
+
+- **Dataset path.** `code.zip` unpacked as-is could not find `dataset/`: `main.py` looked only one folder up and failed with `FileNotFoundError`. It now takes `--data-dir`, then `DATA_DIR`, then `dataset/` next to `main.py`, then `dataset/` next to `code/`. If none of these has the dataset, it stops with a message listing every place it looked.
+- **Error message.** Without a model configured, the run suggested a `--dry-run` flag that does not exist. It now names `--no-llm`.
+- **Validation is enforced.** `output.csv` is written only if the validator finds no errors. Otherwise the run says so, keeps the rejected rows in `output.invalid.csv` and exits with status 1.
+
+The scores and results above come from the submitted version, which is preserved under the [`hackathon-submission`](https://github.com/Gninho-silue/orchestrate-dec26/tree/hackathon-submission) tag. With a warm cache, the fixed code reproduces the submitted `output.csv` byte for byte.
+
 ## Run it
 
 Setup, commands, architecture details and the evaluator are in **[code/README.md](code/README.md)**. The data rules are in [code/DATA_NOTES.md](code/DATA_NOTES.md), with the sample case behind each proven rule and a list of those the samples could not prove.

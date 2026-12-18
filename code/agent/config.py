@@ -5,15 +5,23 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+def work_root() -> Path:
+    """Folder for .env, output.csv, runs/ and .cache/: the repository root, or the folder
+    code.zip was unpacked into (see agent.data.work_root_for)."""
+    from .data import DatasetNotFoundError, work_root as _root
+
+    try:
+        return _root()
+    except DatasetNotFoundError:  # no dataset yet: fall back to the repository layout
+        return Path(__file__).resolve().parents[2]
 
 
 def load_dotenv(path: str | Path | None = None) -> None:
     """Minimal .env loader. Real environment variables always win.
 
-    Without a path: ./.env if present, else the repository-root .env.
+    Without a path: ./.env if present, else the .env in the work root.
     """
-    p = Path(path) if path else (Path(".env") if Path(".env").exists() else REPO_ROOT / ".env")
+    p = Path(path) if path else (Path(".env") if Path(".env").exists() else work_root() / ".env")
     if not p.exists():
         return
     for line in p.read_text(encoding="utf-8").splitlines():
@@ -45,10 +53,11 @@ def load_settings(dry_run: bool = False) -> Settings:
     provider = "fake" if dry_run else env("LLM_PROVIDER", "openai").strip().lower()
     model = "fake-model" if provider == "fake" else env("LLM_MODEL", "").strip()
     if provider != "fake" and not model:
-        raise SystemExit("LLM_MODEL is empty. Set it in .env, or use --dry-run.")
+        raise SystemExit("LLM_MODEL is empty. Set LLM_MODEL and the API key in .env (see "
+                         ".env.example), or run with --no-llm for the deterministic baseline.")
     cache = env("LLM_CACHE_DIR", ".cache/llm").strip()
     if cache and not Path(cache).is_absolute():
-        cache = str(REPO_ROOT / cache)  # same cache whatever the working directory
+        cache = str(work_root() / cache)  # same cache whatever the working directory
     rpm = env("LLM_RPM", "5").strip()
     return Settings(
         provider=provider,

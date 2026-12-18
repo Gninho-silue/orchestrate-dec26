@@ -24,12 +24,12 @@ import sys
 import time
 from pathlib import Path
 
-from .config import REPO_ROOT, load_dotenv
-from .data import DATASET_DIR
+from .config import load_dotenv, work_root
+from .data import dataset_dir
 from .llm import RateLimiter
 from .usage import UsageLedger
 
-CACHE_DIR = REPO_ROOT / ".cache" / "vision"
+CACHE_DIR: Path | None = None  # default: <work root>/.cache/vision (tests may override)
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
 PROMPT = (
     "This image is an ad creative. Describe only what is visible, for a marketer deciding "
@@ -48,27 +48,33 @@ def _host_label(base_url: str) -> str:
     return host[-2] if len(host) >= 2 else "vision"
 
 
+def _cache_dir() -> Path:
+    return CACHE_DIR if CACHE_DIR is not None else work_root() / ".cache" / "vision"
+
+
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def image_paths(dataset_dir: Path = DATASET_DIR) -> list[str]:
+def image_paths(folder: Path | None = None) -> list[str]:
     """Dataset-relative media paths (as ads.media_path stores them) of every image."""
-    media = Path(dataset_dir) / "media"
-    return sorted(p.relative_to(dataset_dir).as_posix() for p in media.rglob("*")
+    folder = Path(folder) if folder else dataset_dir()
+    media = folder / "media"
+    return sorted(p.relative_to(folder).as_posix() for p in media.rglob("*")
                   if p.suffix.lower() in IMAGE_EXT)
 
 
-def cached(media_path: str, dataset_dir: Path = DATASET_DIR) -> dict | None:
-    p = CACHE_DIR / f"{_sha(Path(dataset_dir) / media_path)}.json"
+def cached(media_path: str, folder: Path | None = None) -> dict | None:
+    folder = Path(folder) if folder else dataset_dir()
+    p = _cache_dir() / f"{_sha(folder / media_path)}.json"
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
-def load_descriptions(dataset_dir: Path = DATASET_DIR) -> dict[str, str]:
+def load_descriptions(folder: Path | None = None) -> dict[str, str]:
     """media_path -> description, from the cache only. Never calls the API."""
     out = {}
-    for mp in image_paths(dataset_dir):
-        c = cached(mp, dataset_dir)
+    for mp in image_paths(folder):
+        c = cached(mp, folder)
         if c:
             out[mp] = c["description"]
     return out
@@ -105,9 +111,10 @@ class VisionClient:
                 getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0
         self._call = call
 
-    def describe(self, media_path: str, dataset_dir: Path = DATASET_DIR) -> dict:
-        path = Path(dataset_dir) / media_path
-        hit = cached(media_path, dataset_dir)
+    def describe(self, media_path: str, folder: Path | None = None) -> dict:
+        folder = Path(folder) if folder else dataset_dir()
+        path = folder / media_path
+        hit = cached(media_path, folder)
         if hit:
             if self.usage:
                 self.usage.record(provider=self.provider, model=hit["model"], tag=f"vision:{media_path}",
@@ -127,8 +134,8 @@ class VisionClient:
             raise RuntimeError(f"empty description for {media_path}")
         rec = {"media_path": media_path, "sha256": _sha(path), "model": self.model,
                "description": text, "input_tokens": tin, "output_tokens": tout}
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        (CACHE_DIR / f"{rec['sha256']}.json").write_text(json.dumps(rec, ensure_ascii=False),
+        _cache_dir().mkdir(parents=True, exist_ok=True)
+        (_cache_dir() / f"{rec['sha256']}.json").write_text(json.dumps(rec, ensure_ascii=False),
                                                          encoding="utf-8")
         if self.usage:
             self.usage.record(provider=self.provider, model=self.model, tag=f"vision:{media_path}",

@@ -27,7 +27,7 @@ from .adjudicator import (
     Ambiguity, Decisions, LimitDecision, QuestionParams, Quoted, RecordDecision,
     default_decisions, is_pending, quote_found, validate_decisions,
 )
-from .config import REPO_ROOT, load_settings
+from .config import load_settings, work_root
 from .engine import CaseEvidence
 from .llm import LLMClient, LLMError
 from .run_log import RunLog
@@ -94,7 +94,7 @@ def make_client(run_id: str | None = None) -> tuple[LLMClient, UsageLedger, RunL
     """Client from the repo-root .env; adjudication gets a larger output budget."""
     s = load_settings()
     s = dataclasses.replace(s, max_tokens=int(os.environ.get("ADJ_MAX_TOKENS", "4096")))
-    log = RunLog(root=REPO_ROOT / "runs", run_id=run_id, echo=False)
+    log = RunLog(root=work_root() / "runs", run_id=run_id, echo=False)
     usage = UsageLedger(log.run_id)
     return LLMClient(s, log, usage=usage), usage, log
 

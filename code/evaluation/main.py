@@ -30,9 +30,11 @@ from collections import Counter
 from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parents[1]
-REPO_ROOT = CODE_DIR.parent
 sys.path.insert(0, str(CODE_DIR))
 
+from agent.data import (  # noqa: E402
+    DatasetNotFoundError, dataset_dir, set_dataset_dir, work_root,
+)
 from agent.engine import Case, CaseEvidence, gather_candidates, get_db  # noqa: E402
 from agent.validate_output import JSON_COLUMNS, Report, _validate_row  # noqa: E402
 
@@ -441,8 +443,8 @@ def render(results: list[dict], csv_path: Path, agree: tuple | None) -> str:
 
 def sample_section(db, csv_path: Path, trace_path: Path | None) -> str:
     """Verdicts and agreement for the sample requests, against the worked plans."""
-    req_path = REPO_ROOT / "dataset" / "sample_marketing_requests.csv"
-    exp_path = REPO_ROOT / "dataset" / "sample_output.csv"
+    req_path = dataset_dir() / "sample_marketing_requests.csv"
+    exp_path = dataset_dir() / "sample_output.csv"
     with open(req_path, encoding="utf-8", newline="") as fh:
         reqs = list(csv.DictReader(fh))
     with open(csv_path, encoding="utf-8", newline="") as fh:
@@ -469,9 +471,12 @@ def sample_section(db, csv_path: Path, trace_path: Path | None) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Evaluate an output CSV, one verdict per case.")
-    ap.add_argument("--csv", type=Path, default=REPO_ROOT / "output.csv")
+    ap.add_argument("--csv", type=Path, default=None,
+                    help="CSV to evaluate (default: output.csv beside dataset/)")
+    ap.add_argument("--data-dir", type=Path, default=None,
+                    help="dataset folder (default: $DATA_DIR, then dataset/ beside or above code)")
     ap.add_argument("--requests", type=Path,
-                    default=REPO_ROOT / "dataset" / "marketing_requests.csv")
+                    default=None, help="default: <dataset>/marketing_requests.csv")
     ap.add_argument("--trace", type=Path, default=None,
                     help="decisions.jsonl of the run (writer flags, fallbacks); default: the "
                          "newest runs/*/decisions.jsonl with the same case count")
@@ -483,6 +488,13 @@ def main(argv: list[str] | None = None) -> int:
                          "dataset/sample_output.csv and add the agreement section")
     ap.add_argument("--samples-trace", type=Path, default=None)
     args = ap.parse_args(argv)
+    try:
+        set_dataset_dir(args.data_dir)
+    except DatasetNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    args.csv = args.csv or work_root() / "output.csv"
+    args.requests = args.requests or dataset_dir() / "marketing_requests.csv"
 
     with open(args.requests, encoding="utf-8", newline="") as fh:
         requests = {r["case_id"]: r for r in csv.DictReader(fh)}
@@ -490,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
         rows = {r["case_id"]: r for r in csv.DictReader(fh)}
     trace_path = args.trace
     if trace_path is None:
-        for p in sorted((REPO_ROOT / "runs").glob("*/decisions.jsonl"), reverse=True):
+        for p in sorted((work_root() / "runs").glob("*/decisions.jsonl"), reverse=True):
             with open(p, encoding="utf-8") as fh:
                 ids = {json.loads(line)["case_id"] for line in fh if line.strip()}
             if ids == set(rows):
